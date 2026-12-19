@@ -5,15 +5,15 @@
 -- ===== ␣(空格)：空格跳转 =====
 --   ␣   ：空格跳转；直接输入 1-2 个非空白字符（不包 '）
 --         · 1 或 2 个字符：实时跳到页内离光标最近的匹配字段（不压 jumplist）
---         · 输入后再按一个空格 = 行末锚点（\s*$）：相当于给每行行末加了一个虚拟空格字符，
---           只匹配「行末的该字符」—— 如 `}` + 空格 只匹配行末的 `}`，
---           不匹配 printf("}") 中间的 `}`
+--         · 输入后再按一个空格 = 空格/行末锚点（\ze\%(\s\|$\)）：只匹配「行末或后跟空格的该字符」——
+--           如 `}` + 空格 只匹配行末的 `}` 或后面紧跟空格的 `}`，
+--           不匹配 printf("}") 中间的 `}`（后面跟的是 "，既非空白也非行末）
 --         · 收尾（进入标签阶段）条件：恰好 2 个字符（无空格），或带了空格锚点 ——
 --           页内匹配字段以 Search 高亮，在除最近匹配（光标所在）外的每个匹配字段后的
 --           一个字符上用标签覆盖（a-z，用完 A-Z，再用 0-9；粉色底黑字）；
 --           按标签跳到对应字段，按非标签字母视为空操作，Esc/C-c 取消
 --         · 1 个字符且无空格：不显示标签，按 <CR> 确认（无自动确认）
---   回车（<CR>）= 确认并收尾；空格不再作确认键（只作行末锚点）
+--   回车（<CR>）= 确认并收尾；空格不再作确认键（只作行末/空格锚点）
 --   输入走 vim.fn.input()；实时高亮/跳转挂 CmdlineChanged
 --   输入框收尾：<Esc>/<C-c> 一步退到普通模式（放弃选区）
 --   ␣ / g[ch] / [N]<CR> / G / gg 跳完把起点压入跳转栈（n/N 可往返）
@@ -494,13 +494,13 @@ end
 -- 把 @/、hlsearch、光标更新到当前输入；返回 (模式, 用于提示的 pattern)
 -- 空格跳转：直接输入 1-2 个非空白字符（不包 '）：
 --   · 1 个字符（无空格）：实时跳到最近匹配，不画标签；
---   · 恰好 2 个字符，或输入里带了空格（行末锚点）：实时跳到最近匹配，并自动收尾
+--   · 恰好 2 个字符，或输入里带了空格（空格/行末锚点）：实时跳到最近匹配，并自动收尾
 --     （<CR>，cmdline 光标消失），然后 label_stage() 画标签并用 getcharstr 等标签键；
---   · 空格 = 行末锚点（\s*$）：`}` + 空格 只匹配行末的 `}`；空格不再作确认键；
+--   · 空格 = 空格/行末锚点（\ze\%(\s\|$\)）：`}` + 空格 匹配行末或后跟空格的 `}`；空格不再作确认键；
 --   · Esc = 取消。
 local function preview(raw)
   if not S then return end
-  local anchor  = raw:find(' ') ~= nil           -- 空格 = 行末锚点（\s*$），不再确认
+  local anchor  = raw:find(' ') ~= nil           -- 空格 = 空格/行末锚点（\ze\%(\s\|$\)），不再确认
   local ptext   = raw:gsub('%s', '')             -- 空白不进入 core pattern
   local n       = vim.fn.strchars(ptext)
 
@@ -512,11 +512,11 @@ local function preview(raw)
 
   ptext = (n <= 2) and ptext or vim.fn.strcharpart(ptext, 0, 2)  -- 只取前 1-2 个字符
   local pat = to_vimpat(ptext)                   -- ★ 字面量转义（含 smartcase 前缀）
-  if anchor then pat = pat .. '\\s*$' end         -- ★ 行末锚点：只匹配行末的该字符
+  if anchor then pat = pat .. '\\ze\\%(\\s\\|$\\)' end  -- ★ 空格/行末锚点：匹配行末或后跟空白的该字符
   vim.fn.setreg('/', pat)
   vim.o.hlsearch = true
   -- 基准 = 离 origin 最近的匹配，只在「按 ␣ 时」的固定页范围内，不随滚动漂移
-  -- 缓存键用完整 pat（含 \s*$ 锚点），避免 `}` 与 `} ` 误共用基准
+  -- 缓存键用完整 pat（含锚点），避免 `}` 与 `} ` 误共用基准
   local t
   if S.base and S.base_pat == pat then
     t = S.base
@@ -655,7 +655,7 @@ vim.api.nvim_create_autocmd('CmdlineChanged', {
 --   空格跳转流程：
 --     ␣ → command()：直接输入 1-2 个非空白字符（不包 '）；
 --     1 个字符（无空格）：实时跳到最近匹配，不画标签；按 <CR> 确认；
---     输入 + 空格 = 行末锚点：只匹配行末的该字符（如 `}` + 空格），并立即收尾
+--     输入 + 空格 = 空格/行末锚点：只匹配行末或后跟空格的该字符（如 `}` + 空格），并立即收尾
 --       （<CR>，cmdline 光标消失）；
 --     恰好 2 个字符（无空格）：实时跳到最近匹配，然后自动收尾（<CR>），
 --       进入 label_stage()：页内其余匹配处盖标签（a-z→A-Z→0-9，粉底黑字），
@@ -733,7 +733,7 @@ local function command(prompt)
     return
   end
 
-  local anchor = raw:find(' ') ~= nil         -- 空格 = 行末锚点（不再是确认键）
+  local anchor = raw:find(' ') ~= nil         -- 空格 = 空格/行末锚点（不再是确认键）
   local ptext  = raw:gsub('%s', '')           -- 空白不进入 core pattern
   if ptext == '' then                                   -- 回车/只有空格但没填内容：还原
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
@@ -746,7 +746,7 @@ local function command(prompt)
   vim.fn.histadd('/', ptext2)
 
   S = st
-  local _, pat = preview(raw)                           -- 定位到最近匹配（含行末锚点）
+  local _, pat = preview(raw)                           -- 定位到最近匹配（含锚点）
   S = nil
 
   if pat == '' then
@@ -793,7 +793,7 @@ end
 
 -- 映射
 vim.keymap.set({ 'n', 'v' }, ' ', function() command('jump: ') end,
-  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配；2 字符或带空格锚点自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9，粉底黑字），按标签跳到对应字段，非标签空操作；空格=行末锚点（只匹配行末字符），<CR>=确认，Esc=取消" })
+  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配；2 字符或带空格锚点自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9，粉底黑字），按标签跳到对应字段，非标签空操作；空格=行末/空格锚点（匹配行末或后跟空格的字符），<CR>=确认，Esc=取消" })
 
 -- ══════════════════════════════════════════════════════════════════════
 -- 快跳：g[ch]（限当前行）/ [数字]<CR>（限当前页）

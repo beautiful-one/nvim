@@ -592,6 +592,7 @@ end)
 keymap.set("v", "<C-d>", ":m '>+1<CR>gv=gv")
 keymap.set("v", "<C-u>", ":m '<-2<CR>gv=gv")
 keymap.set("v", "v", "V")
+keymap.set("n", "b", "V")
 
 vim.keymap.set("v", "c", function() -- 复制选中内容
   local save_cursor = vim.api.nvim_win_get_cursor(0)
