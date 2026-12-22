@@ -1,6 +1,6 @@
 -- ~/.config/nvim/lua/space_jump.lua
 -- ␣(空格)：空格跳转 —— 从 small_alter.lua 独立出来的模块
--- 注册映射：␣ / .v / f[ch] / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S；CmdlineChanged 实时预览 autocmd
+-- 注册映射：␣ / .v / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S；CmdlineChanged 实时预览 autocmd
 
 -- ===== ␣(空格)：空格跳转 =====
 --   ␣   ：空格跳转；直接输入 1-2 个非空白字符（不包 '）
@@ -465,7 +465,7 @@ function M.print_stack()
     'back(N 更早): ' .. fmt_stack(st.back),
     'fwd (n 更新): ' .. fmt_stack(st.fwd),
     '最近压栈    : ' .. fmt_log(),
-    '压栈操作    : ␣ 跳转 / [N]<CR> / G / gg  （起点≠光标时压入）',
+    '压栈操作    : ␣ 跳转 / [N]<CR> / G / gg / fk·fj / f,·f.  （起点≠光标时压入）',
   }
   for _, l in ipairs(lines) do
     vim.api.nvim_echo({ { l, 'Normal' } }, true, {})
@@ -928,7 +928,7 @@ vim.keymap.set({ 'n', 'v' }, ' ', function() command('jump: ') end,
   { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配，'.' 通配所有特殊非空白字符；2 字符或带空格锚点自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字；相邻匹配处插入标签不覆盖），按标签跳到对应字段，非标签空操作；空格=行末/空格锚点（首字符为空格时前后双向匹配），<CR>=确认，Esc=取消" })
 
 -- ══════════════════════════════════════════════════════════════════════
--- 快跳：[数字]<CR>（限当前页）   —— 行内最近字符跳转已改为 f[ch]（见上）
+-- 快跳：[数字]<CR>（限当前页）
 -- ══════════════════════════════════════════════════════════════════════
 --   · `[数字]<CR>`：数字可连按多位，按 <CR> 确认后跳到【当前页】(w0..w$)
 --     离光标最近的那处，与 ␣ 命令的跳转模式同范围。
@@ -1060,54 +1060,6 @@ local function quick_jump_page(text)
   hl_page_matches(pat)                         -- flash 本页全部匹配（100ms）
 end
 
--- f[ch]：行内最近字符跳转（原 keymaps.lua 的 f_move_to_nearest，移入本模块）
--- n 模式下 f + 任意字符（含空格）：跳到当前行内离光标最近的该字符。
--- 左右都有匹配时取更近的一侧；距离相同时优先向右（与原生 f 方向一致）。
--- Esc / Ctrl-C 取消；当前行没有该字符时原地不动。
--- 跳完把该字符写入 @/ + last_pat（H/L/J/K 可继续按该字符跳）并 flash 本行全部匹配；
--- 不压 n/N 跳转栈、不压 jumplist。
-local function f_move_to_nearest(char)
-  local win = vim.api.nvim_get_current_win()
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local row, col = pos[1], pos[2]          -- row 1-based, col 0-based byte offset
-  local line = vim.api.nvim_get_current_line()
-
-  local best, best_dist, best_forward
-  local init = 1
-  while true do
-    local s = line:find(char, init, true)
-    if not s then break end
-    local p = s - 1                        -- 0-based byte offset
-    if p ~= col then
-      local forward = p > col
-      local segment = forward and line:sub(col + 1, p) or line:sub(p + 1, col)
-      local dist = vim.fn.strchars(segment)  -- 按字符数而非字节数比较远近
-      if not best_dist or dist < best_dist or (dist == best_dist and forward and not best_forward) then
-        best, best_dist, best_forward = p, dist, forward
-      end
-    end
-    init = s + #char                     -- 跳过整个字符，避免多字节字符重叠匹配
-  end
-
-  if best then
-    vim.api.nvim_win_set_cursor(win, { row, best })
-    local pat = to_vimpat(char)
-    if pat ~= '' then
-      last_pat = pat                             -- H/L/J/K 可接着这个 pattern 续跳
-      vim.fn.setreg('/', pat)
-      vim.cmd('nohlsearch')
-      hl_line_matches(row, scan_line(line, pat)) -- flash 本行全部匹配（100ms）
-    end
-  end
-end
-
-vim.keymap.set("n", "f", function()
-  local ok, char = pcall(vim.fn.getcharstr)
-  if not ok or not char or char == "" then return end
-  if char == "\27" or char == "\3" then return end   -- Esc / Ctrl-C
-  f_move_to_nearest(char)
-end, { desc = "跳转到当前行最近的指定字符（写入 @/ 供 H/L/J/K 续跳）" })
-
 -- gg：原生「首行 / 第 [count] 行」，跳完把起点压入跳转栈（n/N 可往返）
 --   （旧 g[ch] 特殊字符快跳已移除，g 序列交还原生或由其它模块映射）
 vim.keymap.set({ 'n', 'v' }, 'gg', function() native_jump('gg', 'gg') end,
@@ -1173,7 +1125,7 @@ local function quick_map(c, scope)
     { desc = '快跳：' .. c .. '<CR> 跳到本' .. (scope == 'page' and '页' or '行') .. '最近的 ' .. c })
 end
 
--- 快跳只保留数字触发 [N]<CR>（g[ch] 行内快跳已移除；f[ch] 行内最近字符跳转见上）
+-- 快跳只保留数字触发 [N]<CR>
 if QUICK.digits then
   for d = 0, 9 do quick_map(tostring(d), 'page') end
 end
@@ -1319,7 +1271,7 @@ return M
 -- 工具工作原理与功能说明
 -- ══════════════════════════════════════════════════════════════════════
 -- 这是一个「空格驱动的字段跳转（空格跳转）」模块，注册的映射有：
---   ␣(空格) / .v / f[ch] / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S
+--   ␣(空格) / .v / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S
 --
 -- ── 核心概念 ──────────────────────────────────────────────
 -- · 字段：由当前 pattern 在文本中匹配到的一段区间。用户输入一律先经
@@ -1366,16 +1318,6 @@ return M
 --    · 找落点同时顺手收齐整页匹配区间，落点确定后一次性 hl_flash 高亮
 --      整页（省掉 hl_page_matches 的第二次全页扫描）。
 --
--- 4) f[ch] → f_move_to_nearest()：行内最近字符跳转（限当前行）
---    · 触发：n 模式下按 `f` 再按任意字符（含空格），跳到当前行内离光标最近的
---      该字符（左右都有匹配取更近一侧，距离相同优先向右，与原生 f 方向一致）。
---      Esc/C-c 取消；当前行没有该字符时原地不动。
---    · 接入 H/L/J/K：跳完把该字符经 to_vimpat() 写入 @/ + last_pat，并 flash
---      本行全部匹配，所以接着按 H/L/J/K 可沿该字符继续跳。
---    · 不压 n/N 跳转栈、不压 jumplist（直接 nvim_win_set_cursor 移动）。
---    · 说明：逻辑来自原 keymaps.lua 的 f_move_to_nearest，移入本模块；旧 g[ch]
---      特殊字符快跳已移除，g 序列交还原生（gg 单独映射记栈，见 4c）。
---
 -- 4b) [N]<CR> → quick_collect() → quick_jump_page()：页内快跳（限当前页）
 --    · 触发：在 n/v 模式按 `数字`（可连按多位）再按 <CR> 确认 ——
 --      `1<CR>` 跳到本页（w0..w$）离光标最近的 `1`，范围与 ␣ 跳转模式一致。
@@ -1417,7 +1359,7 @@ return M
 --    · 例：依次 1→3→4→6 后 back = [1,3,4]；N 依次回到 4、3、1（同时把
 --      6、4、3 压入 fwd），到底后 N 空操作；n 再沿 3、4、6 前进。
 --    · 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。
---    · ␣ 跳转、[N]<CR> 快跳、原生 G / gg 都会记录起点；起点与当前
+--    · ␣ 跳转、[N]<CR> 快跳、fk / fj 函数/类跳转、f, / f. 符号跳转、原生 G / gg 都会记录起点；起点与当前
 --      光标相同（没有真正移动）时不压栈。
 --    · 调试：:SpaceJumpStack 打印当前窗口的 back/fwd 栈与最近压栈事件（操作名 + 位置）。
 --
@@ -1436,4 +1378,4 @@ return M
 --   里快速扫字段而不污染 Ctrl-O 历史。
 -- · 所有屏幕更新都配显式 redraw：setreg/hlsearch 等变更本身不触发重绘。
 -- · 高亮统一用 Search 组，与原生搜索视觉一致；临时高亮 100ms 后自清。
--- · L/H/J/K 与 [N]<CR> 在 n、v 模式下共用同一套映射，可视模式下同样可用；f[ch] 为 n 模式映射，跳完写入 @/ + last_pat 供 H/L/J/K 续跳。
+-- · L/H/J/K 与 [N]<CR> 在 n、v 模式下共用同一套映射，可视模式下同样可用。

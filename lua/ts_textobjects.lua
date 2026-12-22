@@ -83,8 +83,9 @@ end)
 --         require('nvim-treesitter-textobjects.move').goto_previous('@conditional.outer', 'textobjects')
 -- end)
 
--- 当前函数/类 开头/结尾：mb = 开头，me = 结尾
+-- 当前函数/类 开头/结尾：fk = 开头，fj = 结尾
 -- 若光标在类中的成员函数内：先跳当前函数头/尾；已在函数头/尾则跳当前类头/尾。
+-- 若类中还嵌套类：已在当前类头/尾时逐层向外跳到外层类头/尾。
 local ts_range = vim.treesitter._range or require('nvim-treesitter-textobjects._range')
 
 local function range_edges(range)
@@ -99,11 +100,40 @@ local function range_edges(range)
         return { srow + 1, scol }, { erow + 1, ecol }
 end
 
-local function current_textobject_range(query)
+local function textobject_range_at(query, pos)
         local ok, shared = pcall(require, 'nvim-treesitter-textobjects.shared')
         if not ok then return nil end
-        local ok2, range = pcall(shared.textobject_at_point, query, 'textobjects')
+        local ok2, range = pcall(shared.textobject_at_point, query, 'textobjects', nil, pos)
         if ok2 then return range end
+        return nil
+end
+
+local function current_textobject_range(query)
+        return textobject_range_at(query, vim.api.nvim_win_get_cursor(0))
+end
+
+local function same_range(a, b)
+        if not a or not b then return false end
+        local asr, asc, aer, aec = ts_range.unpack4(a)
+        local bsr, bsc, ber, bec = ts_range.unpack4(b)
+        return asr == bsr and asc == bsc and aer == ber and aec == bec
+end
+
+local function parent_class_range(inner)
+        local srow, scol = ts_range.unpack4(inner)
+        local pos
+        if scol > 0 then
+                pos = { srow + 1, scol - 1 }
+        else
+                local prev_row0 = srow - 1
+                if prev_row0 < 0 then return nil end
+                local line = vim.api.nvim_buf_get_lines(0, prev_row0, prev_row0 + 1, false)[1] or ''
+                pos = { prev_row0 + 1, math.max(#line - 1, 0) }
+        end
+        local outer = textobject_range_at('@class.outer', pos)
+        if outer and not same_range(outer, inner) then
+                return outer
+        end
         return nil
 end
 
@@ -116,38 +146,83 @@ end
 
 local function jump_current(to_end)
         local cur = vim.api.nvim_win_get_cursor(0)
+        local ok_sj, sj = pcall(require, 'space_jump')
+        local origin = (ok_sj and sj.cursor_pos) and sj.cursor_pos() or nil
+        local targets = {}
         local fn = current_textobject_range('@function.outer')
+        if fn then targets[#targets + 1] = fn end
         local cls = current_textobject_range('@class.outer')
+        while cls do
+                targets[#targets + 1] = cls
+                cls = parent_class_range(cls)
+        end
         local function at(pos)
                 return cur[1] == pos[1] and cur[2] == pos[2]
         end
-        if fn then
-                local fs, fe = range_edges(fn)
-                local target = to_end and fe or fs
+        for _, range in ipairs(targets) do
+                local s, e = range_edges(range)
+                local target = to_end and e or s
                 if not at(target) then
                         jump_cursor(target)
+                        if origin and ok_sj and sj.record_origin then
+                                sj.record_origin(origin, to_end and 'fj跳转' or 'fk跳转')
+                        end
                         return
                 end
-                -- 已在当前函数头/尾：若在类中，继续跳到类头/尾
-                if cls then
-                        local cs, ce = range_edges(cls)
-                        jump_cursor(to_end and ce or cs)
-                end
-                return
-        end
-        if cls then
-                local cs, ce = range_edges(cls)
-                jump_cursor(to_end and ce or cs)
         end
 end
 
 vim.keymap.set({ 'n', 'x', 'o' }, 'fk', function()
         jump_current(false)
-end, { desc = '跳到当前函数开头；已在函数开头则跳到当前类开头' })
+end, { desc = '跳到当前函数/类开头；已在开头则逐层跳到外层类开头' })
 
 vim.keymap.set({ 'n', 'x', 'o' }, 'fj', function()
         jump_current(true)
-end, { desc = '跳到当前函数结尾；已在函数结尾则跳到当前类结尾' })
+end, { desc = '跳到当前函数/类结尾；已在结尾则逐层跳到外层类结尾' })
+
+-- 下一个 / 上一个符号开头：function / class / method / constructor
+-- 注：当前 nvim-treesitter-textobjects 查询中 method / constructor 通常归入 @function.outer；
+--     保留 @method.outer / @constructor.outer 以兼容未来或自定义查询。
+local SYMBOL_QUERIES = {
+        '@function.outer',
+        '@class.outer',
+        '@method.outer',
+        '@constructor.outer',
+        '@function.outer',
+        '@class.outer',
+        '@interface',
+}
+
+local function jump_symbol(forward)
+        local ok_sj, sj = pcall(require, 'space_jump')
+        local origin = (ok_sj and sj.cursor_pos) and sj.cursor_pos() or nil
+        local before = vim.api.nvim_win_get_cursor(0)
+        local move = require('nvim-treesitter-textobjects.move')
+        if forward then
+                move.goto_next_start(SYMBOL_QUERIES, 'textobjects')
+        else
+                move.goto_previous_start(SYMBOL_QUERIES, 'textobjects')
+        end
+        local after = vim.api.nvim_win_get_cursor(0)
+        if before[1] ~= after[1] or before[2] ~= after[2] then
+                vim.cmd('normal! zz')
+        end
+        if origin and ok_sj and sj.record_origin then
+                sj.record_origin(origin, forward and 'f,跳转' or 'f.跳转')
+        end
+end
+
+vim.keymap.set({ 'n', 'x', 'o' }, 'm', function()
+        jump_symbol(true)
+end, { desc = '跳到下一个符号开头（function/class/method/constructor）' })
+
+vim.keymap.set({ 'n', 'x', 'o' }, 'M', function()
+        jump_symbol(false)
+end, { desc = '跳到上一个符号开头（function/class/method/constructor）' })
+
+
+
+
 
 -- 可重复移动（README 方案）：; / , 重复上一次移动，f/F/t/T 也支持 ; / ,
 -- 注意：与现有配置冲突 —— , 已被 space_jump.lua 用作 mark_prev；; 已被 keymaps.lua 映射为 r。

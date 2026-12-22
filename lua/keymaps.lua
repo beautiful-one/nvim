@@ -266,22 +266,13 @@ local function content_start(line)
 end
 
 -- gh：跳到正文行首（不再停在 > 上）
-keymap.set({ "n", "v" }, "gh", function()
+keymap.set({ "n", "v" }, "fh", function()
   local line = vim.api.nvim_get_current_line()
   vim.api.nvim_win_set_cursor(0, { vim.api.nvim_win_get_cursor(0)[1], content_start(line) - 1 })
 end, { noremap = true, silent = true, desc = "跳到正文行首" })
 
--- gm：跳到正文中央（l = 正文起点，r = 行尾，取中）
-keymap.set({ "n", "v" }, "gm", function()
-  local line = vim.api.nvim_get_current_line()
-  local l = content_start(line)
-  local r = math.max(#line, l)
-  local mid = math.floor((l + r) / 2)
-  vim.api.nvim_win_set_cursor(0, { vim.api.nvim_win_get_cursor(0)[1], mid - 1 })
-end, { noremap = true, silent = true, desc = "跳到正文中央" })
-
-keymap.set("n", "gl", "$", { noremap = true, silent = true })
-keymap.set("v", "gl", "$h", { noremap = true, silent = true })
+keymap.set("n", "fl", "$", { noremap = true, silent = true })
+keymap.set("v", "fl", "$h", { noremap = true, silent = true })
 
 -- 插入模式向左移动
 keymap.set("i", "L", "<C-o>a", { noremap = true, silent = true })

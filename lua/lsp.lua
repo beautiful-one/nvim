@@ -342,10 +342,10 @@ vim.api.nvim_create_autocmd("LspAttach", {
       vim.keymap.set(mode, lhs, rhs, { buffer = ev.buf, desc = desc })
     end
 
-    map("n", "gd", vim.lsp.buf.definition,      "跳转到定义")
-    map("n", "gD", vim.lsp.buf.declaration, "跳转到声明")
-    map("n", "gy", vim.lsp.buf.type_definition, "跳转到类型定义")
-    map("n", "gi", vim.lsp.buf.implementation,  "跳转到实现")
+    map("n", "fd", vim.lsp.buf.definition,      "跳转到定义")
+    map("n", "fD", vim.lsp.buf.declaration, "跳转到声明")
+    map("n", "fy", vim.lsp.buf.type_definition, "跳转到类型定义")
+    map("n", "fi", vim.lsp.buf.implementation,  "跳转到实现")
     -- map("n", "sr", vim.lsp.buf.references,      "跳转到引用")
     -- map("n", "FM", vim.lsp.buf.format,          "LSP: 格式化")
     map("n", "ef", vim.lsp.buf.hover,           "LSP: 悬挂文档")
