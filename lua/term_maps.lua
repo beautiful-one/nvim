@@ -287,14 +287,81 @@ end
 
   -- 同区内的标签页移动（跨区不跳、首尾不环绕）
   for _, m in ipairs({ 'n', 'v', 'i', 't' }) do
-    map(m, '<A-l>', function() M.section_move(1) end, { desc = '本区内下一个标签页' })
-    map(m, '<A-h>', function() M.section_move(-1) end, { desc = '本区内上一个标签页' })
+    map(m, '<A-.>', function() M.section_move(1) end, { desc = '本区内下一个标签页' })
+    map(m, '<A-,>', function() M.section_move(-1) end, { desc = '本区内上一个标签页' })
   end
-  -- 同一标签页内的窗口切换
-  for _, m in ipairs({ 'n', 'v', 'i', 't' }) do
-    map(m, '<A-.>', '<Cmd>wincmd l<CR>', { desc = '同标签页内切到右窗口' })
-    map(m, '<A-,>', '<Cmd>wincmd h<CR>', { desc = '同标签页内切到左窗口' })
+
+  -- Alt + hjkl 切窗口：
+  --   * 从终端模式 / 插入模式出发时先退出，避免切完还卡在输入态
+  --   * 目标窗口是终端 buffer 时自动 startinsert，切回终端仍保持终端模式
+  local function win_enter(target, mode)
+    if not target then return end
+    if mode == "t" then vim.cmd("stopinsert") end
+    if target ~= vim.api.nvim_get_current_win() then
+      vim.api.nvim_set_current_win(target)
+    end
+    if vim.bo.buftype == "terminal" or mode == "i" then
+      vim.cmd("startinsert")
+    end
   end
+
+  local function win_move(dir)
+    local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+    if mode == "t" then vim.cmd("stopinsert") end
+    vim.cmd("wincmd " .. dir)
+    if vim.bo.buftype == "terminal" or mode == "i" then
+      vim.cmd("startinsert")
+    end
+  end
+
+  -- 当前列内最上 / 最下的普通窗口（浮窗不参与）
+  -- 只考察与当前窗口水平区间重叠（同一列）的窗口，避免跨列左右跳
+  local function edge_win(bottom)
+    local cur = vim.api.nvim_get_current_win()
+    local cur_pos = vim.api.nvim_win_get_position(cur)
+    local cur_col = cur_pos[2]
+    local cur_width = vim.api.nvim_win_get_width(cur)
+    local cur_right = cur_col + cur_width
+    local cur_center = cur_col + cur_width / 2
+
+    local best, best_row, best_dist
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_win_get_config(w).relative == "" then
+        local pos = vim.api.nvim_win_get_position(w)
+        local row, col = pos[1], pos[2]
+        local width = vim.api.nvim_win_get_width(w)
+        local right = col + width
+        if col < cur_right and right > cur_col then
+          local dist = math.abs((col + width / 2) - cur_center)
+          local better = not best
+              or (bottom and (row > best_row or (row == best_row and dist < best_dist)))
+              or (not bottom and (row < best_row or (row == best_row and dist < best_dist)))
+          if better then best, best_row, best_dist = w, row, dist end
+        end
+      end
+    end
+    return best
+  end
+
+  local function win_move_edge(bottom)
+    local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+    win_enter(edge_win(bottom), mode)
+  end
+
+  local actions = {
+    h = function() win_move("h") end,
+    l = function() win_move("l") end,
+    k = function() win_move_edge(false) end, -- 最上面窗口
+    j = function() win_move_edge(true) end,  -- 最下面窗口
+  }
+
+  for _, k in ipairs({ "h", "j", "k", "l" }) do
+    local lh = "<M-" .. k .. ">"
+    for _, m in ipairs({ "n", "v", "i", "t" }) do
+      map(m, lh, actions[k], { silent = true, desc = "Window " .. k })
+    end
+  end
+
 
 
 
@@ -401,7 +468,7 @@ end
   end
 
   for _, m in ipairs({ 'n', 'v', 'i', 't' }) do
-    map(m, '<A-j>', win_jump_prev, { desc = '本标签页内：回上一个窗口（cd -）' })
+    map(m, '<A-n>', win_jump_prev, { desc = '本标签页内：回上一个窗口（cd -）' })
   end
 
 
@@ -509,7 +576,7 @@ end
     -- 落到这里 = 本区已经到头 → 空操作
   end
 
-  map({ 'n', 't', 'v', 'i' }, '<A-k>', function()
+  map({ 'n', 't', 'v', 'i' }, '<A-n>', function()
     local was_term = vim.api.nvim_get_mode().mode:sub(1, 1) == 't'
     if was_term then vim.cmd('stopinsert') end -- 终端模式里先退回 normal 再切标签页
     M.section_toggle()

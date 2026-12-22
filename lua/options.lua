@@ -31,7 +31,7 @@ opt.clipboard:append("unnamedplus")
 
 opt.guicursor = "a:block"
 
-opt.completeopt = "menu,menuone,noselect,popup"
+opt.completeopt = "menu,menuone,noselect"
 opt.updatetime = 200
 
 -- 组合键等待时间 (如 <leader>sw)

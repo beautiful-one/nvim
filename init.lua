@@ -4,6 +4,9 @@ vim.g.mapleader = "."     -- 设置空格为 leader 键
 -- 屏蔽matchit.vim
 vim.g.loaded_matchit = 1
 
+-- 禁用内置 ftplugin 映射，避免覆盖 nvim-treesitter-textobjects 的文档键位
+vim.g.no_plugin_maps = true
+
 
 require('options')
 require('small_alter');
@@ -15,6 +18,41 @@ require('space_jump')
 
 
 
+
+-- avante.nvim 安装/更新后自动下载预编译 Rust 库（无需本地 cargo；
+-- 如需从源码编译可在插件目录执行 :AvanteBuild source=true）
+vim.api.nvim_create_autocmd('PackChanged', {
+        callback = function(ev)
+                if ev.data.spec.name ~= 'avante.nvim' then return end
+                if ev.data.kind ~= 'install' and ev.data.kind ~= 'update' then return end
+                local version = '0.5.0'
+                local ok, ver = pcall(dofile, ev.data.path .. '/lua/avante/version.lua')
+                if ok and type(ver) == 'string' then version = ver end
+                local res = vim.system({ 'bash', ev.data.path .. '/build.sh', version }, {
+                        cwd = ev.data.path,
+                        text = true,
+                }):wait()
+                if res.code ~= 0 then
+                        vim.notify('avante.nvim 预编译库下载失败：\n' .. (res.stderr or ''), vim.log.levels.ERROR)
+                end
+        end,
+})
+
+-- mcphub.nvim 安装/更新后自动安装/校验配套的 mcp-hub（bundled，无需全局安装）
+vim.api.nvim_create_autocmd('PackChanged', {
+        callback = function(ev)
+                if ev.data.spec.name ~= 'mcphub.nvim' then return end
+                if ev.data.kind ~= 'install' and ev.data.kind ~= 'update' then return end
+                local res = vim.system({ vim.v.progpath, '-l', ev.data.path .. '/bundled_build.lua' }, {
+                        cwd = ev.data.path,
+                        text = true,
+                }):wait()
+                if res.code ~= 0 then
+                        local msg = (res.stderr or '') ~= '' and res.stderr or (res.stdout or '')
+                        vim.notify('mcphub.nvim mcp-hub 安装失败：\n' .. msg, vim.log.levels.ERROR)
+                end
+        end,
+})
 
 vim.pack.add {
         --lsp
@@ -47,12 +85,32 @@ vim.pack.add {
 
         -- treesitter
         'https://github.com/nvim-treesitter/nvim-treesitter',
+        -- treesitter 文本对象
+        { src = 'https://github.com/nvim-treesitter/nvim-treesitter-textobjects', version = 'main' },
+
 
         -- nvim-spectre
         'https://github.com/nvim-pack/nvim-spectre',
 
         -- trouble
         'https://github.com/folke/trouble.nvim',
+
+
+        -- avante.nvim AI 编程助手
+        {
+                src = 'https://github.com/avante-corp/avante.nvim',
+                version = 'v0.5.0',
+        },
+        -- avante 必需依赖
+        'https://github.com/MunifTanjim/nui.nvim',
+        'https://github.com/ColinKennedy/mega.logging',
+        'https://github.com/ColinKennedy/mega.cmdparse',
+
+        -- mcphub.nvim MCP 客户端/服务器管理（配合 avante 使用）
+        {
+                src = 'https://github.com/ravitemer/mcphub.nvim',
+                version = 'v7.2.3', -- 与 bundled mcp-hub 5.1.0 配套
+        },
 }
 
 
@@ -107,6 +165,10 @@ require 'nvim-treesitter.config'.setup {
         highlight = { enable = true },
         indent = { enable = true },
 }
+
+
+-- treesitter 文本对象
+require('ts_textobjects')
 
 
 
@@ -313,6 +375,7 @@ vim.lsp.enable({
         -- Cmake
         'neocmake',
 })
+
 
 require('lsp')
 require('lsp_signature_cfg')
@@ -605,10 +668,14 @@ require('jumplist').setup({
 
 require('paste')   -- 粘贴（n/i/x 模式 V + 覆盖粘贴），需先于 keymaps（其 rrl / vim.paste 钩子会用到）
 require('keymaps')
+require('fileds_replace')
 -- require('smart_del').setup() -- 智能删除包裹字符 -- 必须晚于 keymaps，否则 w 会被 keymaps.lua:15 覆盖
 -- require('center_jump').setup()
 require('term_maps')
 require('Oil').setup()
+require('avante_cfg')
+require('mcphub_cfg') -- 需在 avante_cfg 之后：mcphub 的 avante 扩展要注册到已加载的 avante
+
 
 
 

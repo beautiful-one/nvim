@@ -18,6 +18,9 @@ end
 -- 就把这个值调大（40=明显，60+ 很透）。
 vim.o.pumblend = 40
 
+-- 补全菜单最多显示 8 行（超出时在菜单内滚动）
+vim.o.pumheight = 8
+
 -- 补全菜单的“持续性”增强（针对内置补全，通用所有语言/操作符）：
 -- 1) 菜单可见时（pumvisible≠0），每次输入标识符字符都手动重新请求补全并更新菜单，
 --    实现实时前缀过滤（如 p->_m 实时变 _month）。
@@ -25,22 +28,24 @@ vim.o.pumblend = 40
 --    会直接拒绝请求（trigger() 里的拦截），clangd 就是返回 false，所以必须手动
 --    发 textDocument/completion 请求 + vim.fn.complete() 更新菜单。
 -- 2) 菜单关闭后，只要光标前处于“可补全位置”（见 in_completion_pos），就重新触发补全。
---    可补全位置 = 从光标往前找到最后一个 triggerCharacter（如 . > : < " / *），
---    且 triggerChar 到光标之间只能有标识符字符（可空）。这样：
---    t. → 有效（显示全部字段）；t. + 空格 → 无效（空格意味着补全上下文结束）；
---    t._m / p->x → 有效（前缀过滤）；普通单词 hello → 无效（不误触发）。
---    自动适配不同语言（pyright 的 ( [ 等也会生效）。
+--    可补全位置规则（对所有 triggerCharacter 统一，不再区分紧贴型/宽松型）：
+--    · 从光标往前找到最近的 triggerCharacter（来自 LSP completionProvider.triggerCharacters）；
+--      triggerChar 到光标之间只允许 标识符字符 / 空格 / Tab / 非 ASCII 字符
+--      （因为 < 原来就允许空格，现在 . : -> 等也统一生效，空格多少都保持上下文）；
+--    · 当前行没有有效的 triggerCharacter 时不算可补全位置（不再对行首首字符额外触发）；
+--    · 遇到分号 / 右括号等终结字符视为上下文断开，不触发并关闭菜单。
 -- 3) 触发时机：输入字符（InsertCharPre）、退格/删除（TextChangedI）、
 --    进入插入模式（InsertEnter）。
 
--- 判断光标前是否处于“可补全位置”
--- 从光标往前找最后一个 triggerChar：
--- - 紧贴型操作符（. : 以及 -> 的 >）：triggerChar 到光标之间只能有标识符字符（可空）。
---   t. → 有效；t. + 空格 → 无效（空格意味着字段访问结束）。
--- - 宽松型操作符（< > ( [ " / * 等模板/参数/下标类）：允许中间有空格（甚至多个）。
---   vector <  /  vector <  （两个空格）→ 有效；用户常在模板/比较操作符前后加空格。
-local function in_completion_pos()
+-- 补全菜单出现时机的额外触发字符数组（当前为空；以后可在此追加额外触发字符）
+local EXTRA_TRIGGER_CHARS = {}
+
+-- 统一的 trigger 字符集合：额外数组 + 各 LSP 客户端 completionProvider.triggerCharacters
+local function completion_trigger_chars()
   local triggers = {}
+  for _, c in ipairs(EXTRA_TRIGGER_CHARS) do
+    triggers[c] = true
+  end
   for _, client in ipairs(vim.lsp.get_clients({ bufnr = 0 })) do
     local chars =
       vim.tbl_get(client.server_capabilities, "completionProvider", "triggerCharacters") or {}
@@ -48,38 +53,48 @@ local function in_completion_pos()
       triggers[c] = true
     end
   end
-  if not next(triggers) then
-    return false
-  end
+  return triggers
+end
+
+-- 判断光标前是否处于“可补全位置”
+local function in_completion_pos()
+  local triggers = completion_trigger_chars()
 
   local pos = vim.api.nvim_win_get_cursor(0)
   local before = vim.api.nvim_get_current_line():sub(1, pos[2])
+
+  local function is_word_char(c)
+    return c ~= "" and (c:match("[%w_]") ~= nil or c:byte() >= 0x80)
+  end
+  local function is_space_char(c)
+    local b = c:byte()
+    return b == 32 or b == 9 -- 空格 / Tab
+  end
+  local function only_word_or_space(s)
+    for k = 1, #s do
+      local c = s:sub(k, k)
+      if not (is_word_char(c) or is_space_char(c)) then
+        return false
+      end
+    end
+    return true
+  end
+
   local n = #before
   local i = n
   while i >= 1 do
     local c = before:sub(i, i)
     if triggers[c] then
       local rest = before:sub(i + 1)
-      -- 紧贴型：. : 以及 -> 中的 >（前一个字符是 -）
-      local tight = c == "." or c == ":" or (c == ">" and i > 1 and before:sub(i - 1, i - 1) == "-")
-      if tight then
-        if rest:match("^[%w_]*$") then
-          return true
-        end
-      else
-        -- 宽松型：允许标识符 + 空格（模板/参数/下标操作符前后常加空格）
-        if rest:match("^[%w_ ]*$") then
-          return true
-        end
-      end
-      return false
+      -- 所有 trigger character 统一使用宽松规则：允许标识符 / 空格 / Tab / 非 ASCII
+      return only_word_or_space(rest)
     end
-    -- 遇到非标识符、非空格、非 triggerChar 的字符（如分号），说明上下文已断开
-    if not c:match("[%w_ ]") then
-      return false
+    if not (is_word_char(c) or is_space_char(c)) then
+      break -- 遇到终结字符：上下文已断开，不再触发
     end
     i = i - 1
   end
+
   return false
 end
 
@@ -237,14 +252,26 @@ local function manual_complete_request()
   end))
 end
 
-local function completion_refine()
+local function close_completion()
   if vim.fn.pumvisible() ~= 0 then
-    -- 菜单可见：输入标识符字符时手动重新请求，实现实时前缀过滤
-    manual_complete_request()
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-e>", true, false, true), "n", false)
+  end
+end
+
+local function completion_refine()
+  local in_pos = in_completion_pos()
+  if vim.fn.pumvisible() ~= 0 then
+    if in_pos then
+      -- 菜单可见且仍在可补全上下文：手动重新请求，实现实时前缀过滤/退格更新
+      manual_complete_request()
+    else
+      -- 上下文已断开（例如删掉 trigger 字符、输入分号等）：关闭菜单
+      close_completion()
+    end
     return
   end
-  -- 菜单已关闭：光标前处于可补全位置则重新触发
-  if in_completion_pos() then
+  -- 菜单已关闭但仍在可补全上下文（退格 / 空格 / Esc 后进入插入等）：重新触发
+  if in_pos then
     vim.lsp.completion.get()
   end
 end
@@ -260,8 +287,8 @@ local function completion_refine_cb()
 end
 
 -- InsertCharPre 在字符插入前触发，此时 vim.v.char 是即将输入的字符。
--- 若输入的是非标识符字符（如空格、运算符），说明补全上下文即将结束，
--- 不应触发/维持补全（否则 t. 后打空格列表还挂着）。
+-- 这里只在输入标识符字符时做插入前的刷新；空格、trigger 字符等统一交给
+-- TextChangedI 的 completion_refine 按 in_completion_pos 判断（宽松上下文允许空格）。
 local function completion_on_insert_char_pre()
   local char = vim.v.char
   if char ~= nil and char ~= "" and not char:match("[%w_]") then
@@ -298,11 +325,12 @@ vim.api.nvim_create_autocmd("LspAttach", {
     if not client then return end
 
     -- 内置补全：把失败暴露出来，而不是静默无效果
-    -- autotrigger=true 时输入服务器定义的触发字符（如 . 字段访问）会自动弹出补全
+    -- autotrigger=false：所有“补全菜单出现时机”统一由 completion_refine / in_completion_pos
+    -- 控制（避免内置 autotrigger 另立一套触发时机，也避免重复请求）
     if client:supports_method("textDocument/completion") then
       -- vim.g.cpt_enabled == 0 时保持关闭，等 :Cpt on 时再统一恢复
       local ok, err = pcall(vim.lsp.completion.enable, vim.g.cpt_enabled ~= 0, client.id, ev.buf,
-          { autotrigger = true })
+          { autotrigger = false })
       if not ok then
         vim.notify(("vim.lsp.completion.enable 失败: %s"):format(err), vim.log.levels.ERROR)
       end
@@ -339,14 +367,14 @@ vim.api.nvim_create_autocmd("LspAttach", {
 local function cpt_set(want)
   vim.g.cpt_enabled = want and 1 or 0
 
-  -- 1) LSP 内置补全：按 client × buffer 开/关（autotrigger = 服务器触发字符自动弹出）
+  -- 1) LSP 内置补全：按 client × buffer 开/关（统一时机由 lsp.lua 控制，不用 autotrigger）
   if vim.lsp.completion then
     for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
       if vim.api.nvim_buf_is_loaded(bufnr) then
         for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
           if client.server_capabilities.completionProvider then
             vim.lsp.completion.enable(want, client.id, bufnr,
-              want and { autotrigger = true } or nil)
+              want and { autotrigger = false } or nil)
           end
         end
       end

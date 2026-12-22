@@ -1,0 +1,1129 @@
+-- ~/.config/nvim/lua/space_jump.lua
+-- ␣(空格)：空格跳转 —— 从 small_alter.lua 独立出来的模块
+-- 注册映射：␣ / .v / g[ch] / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S
+
+-- ===== ␣(空格)：空格跳转 =====
+--   ␣   ：空格跳转（页内 inner word 标签跳转）
+--         · 按 ␣ 后，当前页（w0..w$）内每个 inner word（范围与 Vim ciw/yiw 一致：
+--           用 Neovim 内部 charclass 按字符 class 分段；空白段不单独贴标签，只作补宽填充）
+--           贪心合并成显示宽度 >= 2 格的匹配单元（不足 2 格吸收后面相邻段，直到 >= 2）：
+--           如 `a.b` → `a.`；`x=11` → `x=` 与 `11`。行尾仍不足 2 格的丢弃。
+--         · 每个单元开头用 inline 插入 2 字符跳转标签（粉色底黑字，SpaceJumpLabel）：
+--           · 当前行（光标所在行）优先用 A-Z 单个大写字母（从左到右，最多 26 个）；
+--           · 其余单元（含当前行超出 26 个的部分）按页内顺序用 aa..zz（26×26=676 个）；
+--           · 光标所在的 inner word 不贴标签。
+--         · 选键：阻塞 getcharstr 读键；单个 A-Z 立刻跳；小写字母：输入首字母后
+--           只重绘显示匹配该首字母的候选标签的第二个字符，再输入第二个字母跳；
+--           Esc/C-c 或无效键取消（清标签、原地不动）。
+--         · 落点为单元起始列（不压 jumplist）；跳完把起点压入跳转栈（n/N 可往返），
+--           单元文本（去尾部空白）经 to_vimpat() 写入 @/ + last_pat，H/L/J/K 可续跳。
+--   空格跳转不再使用 vim.fn.input()/CmdlineChanged，改为阻塞读键选标签
+--   可视模式下不退出可视：标签直接盖在选区上，跳完光标落到目标、选区保留
+--   ␣ / g[ch] / [N]<CR> / G / gg 跳完把起点压入跳转栈（n/N 可往返）
+--   .v  ：可视行模式 + 空格跳转（先 V 选中当前行，再走 ␣ 流程；跳完选区仍保留）
+--   L/H   ：左右字段跳转（限当前行）；J/K：纵向字段跳转（限当前页，可回绕）
+local map = vim.keymap.set
+local META = '[%.%*%[%]\\%^%$~/]'
+
+local M = {}   -- 对外暴露的调试接口（require 时返回）
+
+-- 字面量文本 → Vim 正则（元字符转义；\X → 字面 X）
+-- 智能大小写（smartcase）：pattern 里没有大写字母 → 前缀 \c（忽略大小写）；
+-- 含大写字母 → 前缀 \C（严格）。必须显式写进正则，因为 matchstrpos()/matchadd()
+-- 只认 'ignorecase'、不认 'smartcase'（实测 ic+scs 下 matchstrpos('foo','Foo')
+-- 仍命中，于是 'Foo' 会误匹配小写文本）。
+-- 注：%u 只认 ASCII，非 ASCII 大写按「无大写」处理（即忽略大小写）。
+local function to_vimpat(s)
+  local out, i = {}, 1
+  while i <= #s do
+    local c = s:sub(i, i)
+    if c == '\\' and i < #s then
+      local n = s:sub(i + 1, i + 1)
+      out[#out + 1] = n:find(META) and ('\\' .. n) or n
+      i = i + 2
+    else
+      out[#out + 1] = c:find(META) and ('\\' .. c) or c
+      i = i + 1
+    end
+  end
+  local pat = table.concat(out)
+  if pat == '' then return pat end
+  return (s:find('%u') and '\\C' or '\\c') .. pat
+end
+
+-- text 行内，col 所在匹配的字节区间 [s, e)（不在任何匹配上返回 nil）
+local function match_in_text(text, pat, col)
+  local from = 0
+  while from <= #text do
+    local m = vim.fn.matchstrpos(text, pat, from)
+    if m[2] < 0 then return nil end
+    if col >= m[2] and col < m[3] then return m[2], m[3] end
+    if m[2] > col then return nil end
+    from = m[2] + 1
+  end
+end
+
+-- 光标所在匹配的字节区间 [s, e)
+local function match_at_cursor(pat)
+  return match_in_text(vim.api.nvim_get_current_line(), pat,
+    vim.api.nvim_win_get_cursor(0)[2])
+end
+
+-- 页内离参照点 ref 最近的匹配：{行, 列0基} 或 nil
+-- top/bot 缺省用实时可见行（w0..w$）；空格跳转会传入「按 ␣ 时」的固定页范围，
+-- 保证只在那一页里匹配（不受预览跳转引起的滚动影响）。
+-- ref 落在某匹配里时优先跳到别的匹配；本页只有这一个才停在它上面
+local function nearest_in_page(pat, ref, top, bot)
+  ref = ref or vim.api.nvim_win_get_cursor(0)
+  top = top or vim.fn.line('w0')
+  bot = bot or vim.fn.line('w$')
+  local best, best_d, ref_hit
+  for r = top, bot do
+    local line = vim.api.nvim_buf_get_lines(0, r - 1, r, false)[1] or ''
+    local from = 0
+    while from <= #line do
+      local ok, m = pcall(vim.fn.matchstrpos, line, pat, from)
+      if not ok or m[2] < 0 then break end
+      local inside = (r == ref[1] and ref[2] >= m[2] and ref[2] < m[3])
+      if inside then
+        ref_hit = { r, m[2] }
+      else
+        local d = math.abs(r - ref[1]) * 1000000 + math.abs(m[2] - ref[2])
+        if not best_d or d < best_d then best, best_d = { r, m[2] }, d end
+      end
+      from = m[2] + 1
+    end
+  end
+  return best or ref_hit
+end
+
+-- 字段高亮：对齐搜索模式风，Search 高亮组，100ms 后自动清除
+local hl_ns = vim.api.nvim_create_namespace('JumpLineHL')
+local hl_gen = 0
+local function hl_flash(buf, ranges)   -- ranges: {行(1基), 起始列, 结束列}[]
+  if not ranges or #ranges == 0 then return end
+  hl_gen = hl_gen + 1
+  local gen = hl_gen
+  vim.api.nvim_buf_clear_namespace(buf, hl_ns, 0, -1)
+  for _, r in ipairs(ranges) do
+    vim.api.nvim_buf_add_highlight(buf, hl_ns, 'Search', r[1] - 1, r[2], r[3])
+  end
+  vim.defer_fn(function()
+    if gen == hl_gen then          -- 旧一次的延迟清除不误清新一次的高亮
+      pcall(vim.api.nvim_buf_clear_namespace, buf, hl_ns, 0, -1)
+    end
+  end, 100)
+end
+
+-- H/L：只高亮当前行的字段
+local function hl_line_matches(line, ranges)   -- ranges: {s, e}[]
+  local buf = vim.api.nvim_get_current_buf()
+  local out = {}
+  for _, r in ipairs(ranges) do
+    out[#out + 1] = { line, r[1], r[2] }
+  end
+  hl_flash(buf, out)
+end
+
+-- J/K：高亮当前页（w0..w$）的全部字段
+local function hl_page_matches(pat)
+  local buf = vim.api.nvim_get_current_buf()
+  local out = {}
+  for r = vim.fn.line('w0'), vim.fn.line('w$') do
+    local text = vim.api.nvim_buf_get_lines(0, r - 1, r, false)[1] or ''
+    local from = 0
+    while from <= #text do
+      local ok, m = pcall(vim.fn.matchstrpos, text, pat, from)
+      if not ok or m[2] < 0 then break end
+      out[#out + 1] = { r, m[2], m[3] }
+      from = m[2] + 1
+    end
+  end
+  hl_flash(buf, out)
+end
+
+-- 收集 text 里 pat 的全部匹配区间 {起始列, 结束列}（0 基字节，右开）
+-- 行内 L/H（search_next_line）与快跳（quick_jump）共用
+local function scan_line(text, pat)
+  local out, from = {}, 0
+  while from <= #text do
+    local ok, m = pcall(vim.fn.matchstrpos, text, pat, from)
+    if not ok or m[2] < 0 then break end
+    out[#out + 1] = { m[2], m[3] }
+    from = m[2] + 1
+  end
+  return out
+end
+
+-- 单行文本 text 内：从 col 出发沿 dir 找下一个匹配的起始列（0 基）。
+-- 回绕遵循 wrapscan；无匹配返回 nil。H/L 与命令框里的 h/l 共用。
+local function next_col_in_line(text, pat, col, dir)
+  local ranges = scan_line(text, pat)            -- [start, end) 字节区间
+  local cols = {}
+  for i, r in ipairs(ranges) do cols[i] = r[1] end
+  if #cols == 0 then return nil end
+
+  local s, e = match_in_text(text, pat, col)
+  local anchor
+  if s then
+    anchor = (dir > 0) and e or (s - 1)
+  else
+    anchor = (dir > 0) and (col + 1) or (col - 1)
+  end
+
+  local target
+  if dir > 0 then
+    for _, c in ipairs(cols) do
+      if c >= anchor then target = c break end
+    end
+    if not target and vim.o.wrapscan then target = cols[1] end
+  else
+    for i = #cols, 1, -1 do
+      if cols[i] <= anchor then target = cols[i] break end
+    end
+    if not target and vim.o.wrapscan then target = cols[#cols] end
+  end
+  return target
+end
+
+-- 行内 L/H：在当前行内循环匹配（跳转模式）；回绕遵循 wrapscan
+local function search_next_line(dir, pat)
+  local cur = vim.api.nvim_win_get_cursor(0)
+  local line = cur[1]
+  local text = vim.api.nvim_buf_get_lines(0, line - 1, line, false)[1] or ''
+  local target = next_col_in_line(text, pat, cur[2], dir)
+  if not target then return false end
+  vim.api.nvim_win_set_cursor(0, { line, target })
+  hl_line_matches(line, scan_line(text, pat))   -- ★ 高亮本行匹配到的字段（100ms）
+  return true
+end
+
+-- ── 搜索 pattern 缓存（H/L/J/K 续跳用）──────────────────────
+local last_pat = nil
+
+-- ── 跳转历史栈（n / N 往返）──────────────────────────────────
+-- 每个 nvim 窗口（原窗口 / :vnew / :tnew / term 终端窗口等）拥有独立的
+-- 历史栈：栈按窗口 id 惰性创建，新窗口首次访问即为空，不继承任何其它窗口的栈。
+-- 只记录「跳转起点」，不记录落点；每条记录为 {buffer, 行(1 基), 列(0 基)}。
+--   back：更早方向（N 取栈顶）    fwd：更新方向（n 取栈顶）
+-- 每次跳转把起点压入 back 并清空 fwd；N 从 back 弹到 fwd，n 从 fwd 弹回 back。
+-- 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。
+local JMAX = 200
+local stacks = {}       -- winid -> { back = {...}, fwd = {...}, log = {...} }
+
+-- 取当前窗口的栈；首次访问该窗口时创建空栈（不复制任何其它窗口的状态）
+local function get_stack()
+  local win = vim.api.nvim_get_current_win()
+  local st = stacks[win]
+  if not st then
+    st = { back = {}, fwd = {}, log = {} }
+    stacks[win] = st
+  end
+  return st
+end
+
+-- 窗口关闭时丢弃它的栈，避免 winid 复用串栈 / 内存泄漏
+vim.api.nvim_create_autocmd('WinClosed', {
+  group = vim.api.nvim_create_augroup('SpaceJumpStackIsolation', { clear = true }),
+  callback = function(args)
+    local win = tonumber(args.match)
+    if win then stacks[win] = nil end
+  end,
+  desc = 'space_jump: 关闭窗口时清理该窗口的跳转栈',
+})
+
+local function cur_pos()
+  local c = vim.api.nvim_win_get_cursor(0)
+  return { vim.api.nvim_get_current_buf(), c[1], c[2] }
+end
+
+local function same_pos(a, b)
+  return a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+end
+
+-- 记录最近压栈事件（当前窗口）：{ {src=操作名, pos=位置}, ... }
+local function log_push(src, pos)
+  local log = get_stack().log
+  log[#log + 1] = { src = src, pos = pos }
+  if #log > 50 then table.remove(log, 1) end
+end
+
+-- 压入当前窗口的回退栈（与栈顶相同则不重复）；返回是否真的入栈
+local function push_back(pos, src)
+  local back = get_stack().back
+  if #back > 0 and same_pos(back[#back], pos) then return false end
+  back[#back + 1] = pos
+  if #back > JMAX then table.remove(back, 1) end
+  if src then log_push(src, pos) end
+  return true
+end
+
+-- 一次跳转：把起点压入 back，落点不入栈；新跳转丢弃前进分支。
+-- 起点与当前光标相同（本次没有真正移动）时不压栈。
+local function record_jump(origin, src)
+  if not origin or same_pos(origin, cur_pos()) then return end
+  push_back(origin, src)
+  get_stack().fwd = {}
+end
+
+-- 原生动作（G / gg）也记栈：执行前取起点，执行后再交给 record_jump 压入 back
+-- （没真正移动时由 record_jump 判定：不压栈，也不清 fwd）。
+-- keys 原样交还原生语义（带 v:count 则拼回计数前缀），落点与原生完全一致；
+-- 'n' 不复映射（避免再次命中 G / g 映射），'x' 立即执行，执行完才能读到落点。
+local function native_jump(keys, src)
+  local origin = cur_pos()
+  local cnt    = vim.v.count
+  local seq    = (cnt > 0 and tostring(cnt) or '') .. keys
+  vim.api.nvim_feedkeys(seq, 'nx', false)
+  record_jump(origin, src or keys)
+end
+
+-- 跳到某位置（可跨 buffer；条目失效则返回 false，无副作用）
+local function goto_hist(pos)
+  if not vim.api.nvim_buf_is_valid(pos[1]) then return false end
+  if vim.api.nvim_get_current_buf() ~= pos[1] then
+    if not pcall(vim.api.nvim_win_set_buf, 0, pos[1]) then return false end
+  end
+  local row = math.max(1, math.min(pos[2], vim.api.nvim_buf_line_count(pos[1])))
+  local text = vim.api.nvim_buf_get_lines(pos[1], row - 1, row, false)[1] or ''
+  local col = math.max(0, math.min(pos[3], #text > 0 and #text - 1 or 0))
+  pcall(vim.api.nvim_win_set_cursor, 0, { row, col })
+  return true
+end
+
+-- dir = -1 更早(N) / +1 更新(n)；该方向没有可用记录时什么也不做
+local function hist_goto(dir)
+  local st = get_stack()
+  local src = (dir < 0) and st.back or st.fwd
+  while #src > 0 do
+    local target = src[#src]
+    local cur = cur_pos()
+    if goto_hist(target) then
+      src[#src] = nil                            -- 弹出
+      local dst = (dir < 0) and st.fwd or st.back
+      dst[#dst + 1] = cur
+      if #dst > JMAX then table.remove(dst, 1) end
+      return
+    end
+    src[#src] = nil                              -- 丢弃失效条目
+  end
+end
+
+-- ── 调试：查看当前跳转栈 ──────────────────────────────────
+local function fmt_pos(p)
+  return string.format('%d:%d', p[2], p[3])
+end
+
+local function fmt_stack(t)
+  local out = {}
+  for i, p in ipairs(t) do out[i] = fmt_pos(p) end
+  return '[' .. table.concat(out, ' ') .. ']'
+end
+
+-- 返回当前窗口的栈：{ back = {...}, fwd = {...} }
+function M.jump_stack()
+  local st = get_stack()
+  return { back = st.back, fwd = st.fwd }
+end
+
+-- 供外部模块（如 keymaps.lua 的 gj/gk）记录跳转起点。
+-- origin 由调用方在移动前用 M.cursor_pos() 取，移动后再调用本函数。
+function M.cursor_pos()
+  return cur_pos()
+end
+
+function M.record_origin(origin, src)
+  record_jump(origin, src or '其它跳转')
+end
+
+-- 打印当前栈 + 会压栈的操作清单
+function M.print_stack()
+  local st = get_stack()
+  local function fmt_log()
+    if #st.log == 0 then return '(无)' end
+    local out = {}
+    for _, e in ipairs(st.log) do
+      out[#out + 1] = e.src .. ' ' .. fmt_pos(e.pos)
+    end
+    return table.concat(out, ' | ')
+  end
+  local lines = {
+    '窗口        : ' .. tostring(vim.api.nvim_get_current_win()),
+    'back(N 更早): ' .. fmt_stack(st.back),
+    'fwd (n 更新): ' .. fmt_stack(st.fwd),
+    '最近压栈    : ' .. fmt_log(),
+    '压栈操作    : ␣ 跳转 / g[ch] / [N]<CR> / G / gg  （起点≠光标时压入）',
+  }
+  for _, l in ipairs(lines) do
+    vim.api.nvim_echo({ { l, 'Normal' } }, true, {})
+  end
+end
+
+vim.api.nvim_create_user_command('SpaceJumpStack', function()
+  M.print_stack()
+end, { desc = '打印 space_jump 跳转栈（back/fwd）' })
+
+
+
+
+
+
+
+-- 纵向字段跳转的纯计算（J/K 核心）：从 pos[1] 行沿 dir 在页 [top, bot] 内
+-- 找第一个含匹配的行，落在与该字段列最接近的匹配上（可回绕）。
+-- pos 为 {行, 列(匹配起始)}；返回终点 {行, 列}, 途经的匹配区间 ranges。
+local function vertical_target(pos, dir, pat, top, bot)
+  local base_col = pos[2]
+  local n = bot - top + 1                     -- 页内行数，一圈内覆盖全部
+  local ranges = {}
+  local row = pos[1] + dir
+  for _ = 1, n do
+    if row > bot then row = top end           -- 越出页底 → 回绕到页顶
+    if row < top then row = bot end           -- 越出页顶 → 回绕到页底
+    local text = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
+    local best, best_d
+    for _, m in ipairs(scan_line(text, pat)) do
+      ranges[#ranges + 1] = { row, m[1], m[2] }
+      local d = math.abs(m[1] - base_col)
+      if not best_d or d < best_d then best, best_d = m[1], d end
+    end
+    if best then return { row, best }, ranges end
+    row = row + dir
+  end
+  return nil, ranges
+end
+
+
+
+
+
+-- ── 标签（空格跳转：␣ 后在缓冲区里给 inner word 盖标签）────────────
+local label_ns = vim.api.nvim_create_namespace('SpaceJumpLabel')
+vim.api.nvim_set_hl(0, 'SpaceJumpLabel', { bg = '#FF69B4', fg = '#000000', bold = true })
+
+-- 清掉当前缓冲区的标签/高亮
+local function clear_labels()
+  if vim.api.nvim_buf_is_valid(0) then
+    pcall(vim.api.nvim_buf_clear_namespace, 0, label_ns, 0, -1)
+  end
+end
+
+-- ── inner word 扫描（与 Vim ciw/yiw 范围一致）──────────────────
+-- 每个 UTF-8 字符用 Neovim 内置 charclass()（内部 mb_get_class）取 class：
+--   0 空白 / 1 标点 / 2 普通单词字符 / >2 CJK、emoji 等各自独立 class。
+-- 相同 class 的连续字符即一个 inner word（空白也算一类 inner word）。
+local cls_cache = {}   -- iskeyword 字符串 -> { [字符] = class }
+
+local function next_char(s, i)   -- i 为 1 基字节下标，返回字符与下一个 1 基下标
+  local b = s:byte(i)
+  local len = 1
+  if b >= 0xF0 then len = 4
+  elseif b >= 0xE0 then len = 3
+  elseif b >= 0xC0 then len = 2 end
+  if i + len - 1 > #s then len = 1 end
+  return s:sub(i, i + len - 1), i + len
+end
+
+-- 返回一行内全部 inner word：{ start=0基字节, stop=右开字节, text, cls }
+local function inner_word_tokens(line)
+  local isk = vim.bo.iskeyword
+  local cmap = cls_cache[isk]
+  if not cmap then cmap = {}; cls_cache[isk] = cmap end
+  local function cls_of(ch)
+    local c = cmap[ch]
+    if c == nil then c = vim.fn.charclass(ch); cmap[ch] = c end
+    return c
+  end
+  local out, i, n = {}, 1, #line
+  while i <= n do
+    local ch, ni = next_char(line, i)
+    local cls = cls_of(ch)
+    local j = ni
+    while j <= n do
+      local ch2, nj = next_char(line, j)
+      if cls_of(ch2) ~= cls then break end
+      j = nj
+    end
+    out[#out + 1] = { start = i - 1, stop = j - 1, text = line:sub(i, j - 1), cls = cls }
+    i = j
+  end
+  return out
+end
+
+-- 把一行内的 inner word 贪心合并成「显示宽度 >= 2 格」的匹配单元：
+-- 不足 2 格的段吸收后面的段（包括空白/标点/相邻词）直到宽度 >= 2；
+-- 行尾仍不足 2 格的单元丢弃。空白单元不单独作为匹配目标（只作为补宽填充）。
+-- 返回 units（{ start, stop, text, toks={首token下标, 末token下标} }）与 tokens。
+local function page_units(line)
+  local toks = inner_word_tokens(line)
+  local units = {}
+  local i, n = 1, #toks
+  while i <= n do
+    if toks[i].cls == 0 then
+      i = i + 1
+    else
+      local start = toks[i].start
+      local stop  = toks[i].stop
+      local w = vim.fn.strdisplaywidth(toks[i].text)
+      local j = i
+      while w < 2 and j < n do
+        j = j + 1
+        stop = toks[j].stop
+        w = w + vim.fn.strdisplaywidth(toks[j].text)
+      end
+      if w >= 2 then
+        units[#units + 1] = { start = start, stop = stop,
+                              text = line:sub(start + 1, stop),
+                              toks = { i, j } }
+      end
+      i = j + 1
+    end
+  end
+  return units, toks
+end
+
+local UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+local LOWER = 'abcdefghijklmnopqrstuvwxyz'
+local LOWER_MAX = #LOWER * #LOWER   -- 676
+
+local function lower_label(idx)    -- idx 0 基：0→aa, 1→ab, ..., 675→zz
+  local a = math.floor(idx / 26)
+  local b = idx % 26
+  return LOWER:sub(a + 1, a + 1) .. LOWER:sub(b + 1, b + 1)
+end
+
+-- 画页内标签：返回 { 标签字符串 → { 行(1基), 起始列(0基), 单元文本 } }
+-- 跳过光标所在 inner word；当前行单元用 A-Z，其它（含当前行溢出）用 aa..zz。
+local function draw_word_labels(origin, top, bot)
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_clear_namespace(buf, label_ns, 0, -1)
+  local labels = {}
+  local up, lo = 0, 0
+  for r = top, bot do
+    local line = vim.api.nvim_buf_get_lines(0, r - 1, r, false)[1] or ''
+    if line ~= '' then
+      local units, toks = page_units(line)
+      local cursor_tok
+      if r == origin[1] then
+        for idx, t in ipairs(toks) do
+          if origin[2] >= t.start and origin[2] < t.stop then
+            if t.cls ~= 0 then cursor_tok = idx end
+            break
+          end
+        end
+      end
+      for _, u in ipairs(units) do
+        local skip = cursor_tok and cursor_tok >= u.toks[1] and cursor_tok <= u.toks[2]
+        if not skip then
+          local lab
+          if r == origin[1] and up < #UPPER then
+            up = up + 1
+            lab = UPPER:sub(up, up)
+          elseif lo < LOWER_MAX then
+            lab = lower_label(lo)
+            lo = lo + 1
+          end
+          if lab then
+            vim.api.nvim_buf_set_extmark(buf, label_ns, r - 1, u.start, {
+              virt_text = { { lab, 'SpaceJumpLabel' } },
+              virt_text_pos = 'inline',
+            })
+            labels[lab] = { r, u.start, u.text }
+          end
+        end
+      end
+    end
+  end
+  return labels
+end
+
+
+
+-- ── 可视模式工具 ─────────────────────────────────────────────
+local ESC = vim.api.nvim_replace_termcodes('<Esc>', true, false, true)
+
+local function in_visual()
+  return vim.fn.mode():match('^[vV\22]') ~= nil
+end
+
+
+
+
+
+
+
+-- ── 命令入口 ────────────────────────────────────────────
+-- 空格跳转：在页内每个 inner word 单元开头 inline 插入跳转标签，读标签键跳过去。
+-- 输入 A-Z 直接跳；输入小写首字母后只显示匹配首字母的候选标签的第二个字符，
+-- 再读第二个字母跳；Esc/C-c/无效键取消。
+local function command()
+  local origin = vim.api.nvim_win_get_cursor(0)
+  local buf    = vim.api.nvim_get_current_buf()
+  local top    = vim.fn.line('w0')
+  local bot    = vim.fn.line('w$')
+
+  local labels = draw_word_labels(origin, top, bot)
+  pcall(vim.cmd, 'redraw')
+  if next(labels) == nil then                              -- 没有可跳标签：不阻塞等键
+    clear_labels()
+    return
+  end
+
+  -- 输入小写首字母后：清掉全部标签，只给首字母匹配的候选标签显示第二个字符
+  local function show_second_chars(first)
+    local any = false
+    vim.api.nvim_buf_clear_namespace(buf, label_ns, 0, -1)
+    for lab, t in pairs(labels) do
+      if #lab == 2 and lab:sub(1, 1) == first then
+        any = true
+        vim.api.nvim_buf_set_extmark(buf, label_ns, t[1] - 1, t[2], {
+          virt_text = { { lab:sub(2, 2), 'SpaceJumpLabel' } },
+          virt_text_pos = 'inline',
+        })
+      end
+    end
+    return any
+  end
+
+  local target
+  local ok = pcall(function()
+    local c = vim.fn.getcharstr()
+    if c == '' or c == '\27' or c == '\3' then return end
+    if c:match('^[A-Z]$') then
+      target = labels[c]
+      return
+    end
+    if c:match('^[a-z]$') then
+      if not show_second_chars(c) then return end
+      pcall(vim.cmd, 'redraw')
+      local c2 = vim.fn.getcharstr()
+      if c2 == '' or c2 == '\27' or c2 == '\3' then return end
+      if c2:match('^[a-z]$') then target = labels[c .. c2] end
+    end
+  end)
+
+  clear_labels()
+  if not ok or not target then
+    pcall(vim.cmd, 'redraw')
+    return
+  end
+
+  vim.api.nvim_win_set_cursor(0, { target[1], target[2] })
+  record_jump({ buf, origin[1], origin[2] }, '␣跳转')
+  -- 把所选单元文本（去掉尾部补宽空白）登记为搜索 pattern，H/L/J/K 可继续跳
+  local wpat = to_vimpat((target[3]:gsub('%s+$', '')))
+  if wpat ~= '' then
+    last_pat = wpat
+    vim.fn.setreg('/', wpat)
+    vim.cmd('nohlsearch')
+  end
+  pcall(vim.cmd, 'redraw')
+end
+
+-- 映射
+vim.keymap.set({ 'n', 'v' }, ' ', function() command() end,
+  { desc = "空格跳转：当前页每个 inner word（ciw/yiw 范围，宽度≥2 合并）开头 inline 插入跳转标签（当前行 A-Z，其它 aa-zz，粉底黑字），小写首字母后只显示候选的第二字符；输入标签跳到对应段首；光标所在词不贴；Esc 取消" })
+
+-- ══════════════════════════════════════════════════════════════════════
+-- 快跳：g[ch]（限当前行）/ [数字]<CR>（限当前页）
+-- ══════════════════════════════════════════════════════════════════════
+--   · `g` 后跟【一个】特殊字符，立刻跳到本行最近的那处：
+--     `g}` → 本行最近的 `}`，`g;` → 本行最近的 `;`，无需再按 ␣。
+--     按下的不是特殊字符时，把 `g` + 该键原样交还 Vim，因此 gg / gj /
+--     gk / gd / gv 等原生或已映射的 g 序列照常工作。
+--   · `[数字]<CR>`：数字可连按多位，按 <CR> 确认后跳到【当前页】(w0..w$)
+--     离光标最近的那处，与 ␣ 命令的跳转模式同范围。
+--   · 特殊字符集不再注册单键映射，所以 `!` `@` `#` ... 这些键恢复原生行为，
+--     不会再干扰其它映射；代价是 g 后的这些字符优先当跳转使用，个别原生
+--     g 命令（g_ g$ g^ g* g# g; g, g@ g& g? g< 等）被让位。
+--   · 落点规则与 ␣ 命令的跳转模式一致：取离光标最近的一处（光标所在
+--     那处跳过），跳完 flash 高亮全部匹配，pattern 写入 @/（H/L 可续跳）；
+--     不压 jumplist；跳转起点压入跳转栈（与 ␣ 命令一致，n/N 可往返）。
+local QUICK = {
+  -- g 之后可跳转的特殊字符（可自行增删）。'.' 若作 mapleader 也不影响：
+  -- 这里是阻塞读键，不经过映射解析。
+  -- 注意：本表不注册单键映射，只在 g 前缀后匹配，故不会覆盖这些键本身。
+  chars = { '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '-', '_', '=',
+            '+', '{', '}', '[', ']', ';', ':', "'", '"', ',', '.', '/', '?',
+            '\\', '<', '>', ' ' },
+  digits = true,      -- 数字 0-9 仍可触发 [N]<CR>（同时保留 [N]j / [N]G 等原生计数）
+  -- nil = 一直等到下一个键（零延迟，但单独按特殊字符会等）
+  -- 数字 = 该毫秒数内没有下一个键就自动放弃快跳、按原生执行
+  timeout = nil,
+}
+
+local quick_set = {}
+for _, c in ipairs(QUICK.chars) do quick_set[c] = true end
+
+-- 快跳输入的两字符别名（与 keymaps.lua 的按键约定一致，仅用于数字触发的收集）：
+--   ,, → <    ,< → <<    .. → >    .> → >>
+-- 前置键 , / . 后面的那个键虽然不在触发集里，也可以吃进 pattern。
+local ALIAS = {
+  [','] = { [','] = '<', ['<'] = '<<' },
+  ['.'] = { ['.'] = '>', ['>'] = '>>' },
+}
+
+-- 原始按键序列 → 真正的 pattern 文本（最后落单的 , / . 按字面保留）
+local function quick_text(keys)
+  local out, i = {}, 1
+  while i <= #keys do
+    local alias = ALIAS[keys[i]] and ALIAS[keys[i]][keys[i + 1] or '']
+    if alias then
+      out[#out + 1] = alias
+      i = i + 2
+    else
+      out[#out + 1] = keys[i]
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+-- 能并入 pattern 的键：特殊字符 / 数字（#c==1 排除功能键与多字节字符）/ 前缀后的 < >
+local function quick_key(c, prev)
+  if #c ~= 1 then return false end
+  if quick_set[c] then return true end
+  if prev and ALIAS[prev] and ALIAS[prev][c] then return true end
+  return QUICK.digits and c:match('^%d$') ~= nil
+end
+
+-- 当前模式里是否存在「以 seq 开头且比 seq 更长」的映射。
+-- 有则整段交回映射系统，保留 leader / [ ] 前缀映射的语义；
+-- 本模块自己的映射都是单键，不会被 #lhs > #seq 命中。
+local function quick_has_map(seq)
+  local mode = (vim.fn.mode():sub(1, 1) == 'n') and 'n' or 'v'
+  for _, km in ipairs(vim.api.nvim_get_keymap(mode)) do
+    if #km.lhs > #seq and km.lhs:sub(1, #seq) == seq then return true end
+  end
+  return false
+end
+
+-- 放弃快跳：把已收集字符 + 触发放弃的键按原顺序交还 Vim。
+-- feedkeys 的 'i' 是「插到按键队列最前」，所以后喂的会排在前面。
+local function quick_replay(prefix, key)
+  if key == '' then
+    vim.api.nvim_feedkeys(prefix, 'ni', false)              -- 超时/无后续键：纯原生
+  elseif quick_has_map(prefix .. key) then
+    vim.api.nvim_feedkeys(prefix .. key, 'i', false)        -- 整段走映射（leader 等）
+  else
+    vim.api.nvim_feedkeys(key, 'i', false)                  -- 后续键：仍走映射
+    vim.api.nvim_feedkeys(prefix, 'ni', false)              -- 已收集字符：按原生执行
+  end
+end
+
+-- 本行内离 col 最近的一处匹配起始列（跳过光标所在的那一处）
+local function quick_target(ranges, col)
+  local best, best_d
+  for _, r in ipairs(ranges) do
+    if col < r[1] or col >= r[2] then
+      local d = math.abs(r[1] - col)
+      if not best_d or d < best_d then best, best_d = r[1], d end
+    end
+  end
+  return best
+end
+
+-- 执行快跳：字面量 → 正则 → 本行最近匹配 → 高亮 + 记栈
+local function quick_jump(text)
+  local pat = to_vimpat(text)
+  if pat == '' then return end
+  local origin = cur_pos()
+  local row, col = origin[2], origin[3]
+  local cur_line = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
+  local ranges = scan_line(cur_line, pat)
+  if #ranges == 0 then
+    vim.api.nvim_echo({ { 'no "' .. text .. '" on line', 'WarningMsg' } }, true, {})
+    return
+  end
+  local t = quick_target(ranges, col)
+  if t then
+    vim.api.nvim_win_set_cursor(0, { row, t })
+    record_jump(origin, 'g快跳')                   -- ★ 跳完记起点（未真正移动时不压栈）
+    last_pat = pat                               -- H/L 可接着这个 pattern 续跳
+    vim.fn.setreg('/', pat)
+    vim.cmd('nohlsearch')                        -- 跳转模式不留高亮（同 ␣ 命令）
+  end
+  hl_line_matches(row, ranges)                   -- flash 本行全部匹配（100ms）
+end
+
+-- 执行页内快跳（[数字]<CR> 用）：范围与 ␣ 命令一致（w0..w$，离光标最近）
+local function quick_jump_page(text)
+  local pat = to_vimpat(text)
+  if pat == '' then return end
+  local origin = cur_pos()                        -- ★ 记起点（与 ␣ 命令一致，n/N 可返回）
+  local t = nearest_in_page(pat)
+  if not t then
+    vim.api.nvim_echo({ { 'no "' .. text .. '" on page', 'WarningMsg' } }, true, {})
+    return
+  end
+  vim.api.nvim_win_set_cursor(0, t)
+  record_jump(origin, '[N]<CR>跳转')              -- ★ 跳完记起点（未真正移动时不压栈）
+  last_pat = pat                               -- H/L 可接着这个 pattern 续跳
+  vim.fn.setreg('/', pat)
+  vim.cmd('nohlsearch')                        -- 跳转模式不留高亮（同 ␣ 命令）
+  hl_page_matches(pat)                         -- flash 本页全部匹配（100ms）
+end
+
+-- g[ch]：只读一个字符。是特殊字符就立刻本行跳转；否则把 g + 键交还 Vim，
+-- 保留 gj / gk / gd 等原生或已映射的 g 序列。
+-- 注意：如果 g + 键本身有映射（如 gj / gk），映射引擎会先匹配它，根本不会
+-- 进到这里；能进到这里的非特殊字符已无 g+c 映射，故按原生执行即可。
+-- `gg` 不是映射，而是这里的 c == 'g' 分支：按原生 gg 跳转，但顺带把起点
+-- 压入跳转栈（这样快按 gg 与按 g 停顿后再按 g 的路径完全一致）。
+local function quick_g()
+  local c
+  local ok = pcall(function() c = vim.fn.getcharstr() end)
+  if not ok or c == nil or c == '' then return end
+  if c == '\27' or c == '\3' then return end          -- Esc / C-c：取消
+  if #c == 1 and quick_set[c] then
+    quick_jump(c)                                    -- 只吃一个字符，立刻跳
+    return
+  end
+  if c == 'g' then                                   -- gg：原生首行跳转，起点也压栈
+    native_jump('gg', 'gg')
+    return
+  end
+  -- 'n' = 不复映射：避免再次触发本 g 映射；g + 键按原生语义执行
+  vim.api.nvim_feedkeys('g' .. c, 'n', false)
+end
+
+vim.keymap.set({ 'n', 'v' }, 'g', quick_g,
+  { desc = '快跳：g[特殊字符] 跳到本行最近的特殊字符（其它键交还原生 g）' })
+
+-- G：原生「跳到末行 / 第 [count] 行」，跳完把起点压入跳转栈（n/N 可往返）
+--   gg 走 quick_g() 里的 c == 'g' 分支（见上），两条路径落点与压栈行为一致。
+--   不改变原生行为（jumplist / 折叠 / 计数 / 可视模式选区扩展全部照旧）。
+vim.keymap.set({ 'n', 'x' }, 'G', function() native_jump('G', 'G') end,
+  { desc = '原生 G 跳转（末行 / [count] 行），起点压入跳转栈（n/N 可往返）' })
+
+local quick_busy = false
+
+local function quick_echo(keys)
+  -- 显示翻译后的 pattern（,, 显示为 <，,< 显示为 <<），让按键与目标字段对得上
+  vim.api.nvim_echo({ { ' <CR>', 'Special' }, { quick_text(keys), 'WarningMsg' } }, false, {})
+  pcall(vim.cmd, 'redraw')
+  -- redraw 之后终端光标往往被留在消息行（屏幕底行），看起来像“光标跳走了”。
+  -- 再单独刷一次光标：消息仍留在底行，caret 回到缓冲区里的真实位置。
+  pcall(vim.api.nvim__redraw, { cursor = true, flush = true })
+end
+
+-- 触发键已消耗在 first 里；之后阻塞读键，直到 <CR>(确认) / Esc(取消) / 其它键(放弃)
+-- scope: 'page'（数字触发，页内 w0..w$）/ 其它（g 触发，本行）
+local function quick_collect(first, scope)
+  if quick_busy then return end                  -- 防重入：回放的键又命中本映射时只放过一层
+  quick_busy = true
+  local keys = { first }
+  local ok, text, why, aux = pcall(function()
+    quick_echo(keys)
+    while true do
+      local c
+      if QUICK.timeout then c = vim.fn.getcharstr(QUICK.timeout) else c = vim.fn.getcharstr() end
+      if c == '' then return nil, 'replay', '' end      -- 超时：放弃快跳
+      if c == '\27' or c == '\3' then
+        return nil, 'abort', 'normal'                 -- Esc / C-c：取消快跳
+      end
+      if c == '\r' or c == '\n' then return quick_text(keys), 'ok' end
+      if quick_key(c, keys[#keys]) then
+        keys[#keys + 1] = c
+        quick_echo(keys)                         -- 连续输入：实时显示 pattern
+      else
+        return nil, 'replay', c                  -- 不是 pattern 字符：放弃快跳
+      end
+    end
+  end)
+  quick_busy = false
+  vim.api.nvim_echo({ { '' } }, false, {})        -- 清掉输入提示
+  if not ok then return end                      -- 被中断：当作取消
+  if why == 'ok' then
+    if text and text ~= '' then
+      if scope == 'page' then quick_jump_page(text) else quick_jump(text) end
+    end
+  elseif why == 'replay' then
+    quick_replay(table.concat(keys), aux)
+  elseif why == 'abort' and in_visual() then
+    -- 还原原生 <Esc>：退出可视模式，光标留在原位
+    vim.api.nvim_feedkeys(ESC, 'nx', false)
+  end
+end
+
+local function quick_map(c, scope)
+  vim.keymap.set({ 'n', 'v' }, c, function() quick_collect(c, scope) end,
+    { desc = '快跳：' .. c .. '<CR> 跳到本' .. (scope == 'page' and '页' or '行') .. '最近的 ' .. c })
+end
+
+-- 特殊字符不再注册单键映射（改走 g 前缀），只保留数字触发 [N]<CR>
+if QUICK.digits then
+  for d = 0, 9 do quick_map(tostring(d), 'page') end
+end
+
+-- 对外：想绑到别的键时直接调 M.quick_jump('==') / M.quick_jump_page('1')
+M.quick_jump = quick_jump
+M.quick_jump_page = quick_jump_page
+
+-- 启动自检：快跳触发键必须仍是本模块自己的 n 模式映射。
+-- 被后续模块（keymaps.lua / lsp 等）覆盖时，n 模式快跳会静默失效，
+-- 只有 v 模式还能用 —— 这种「半个模式坏掉」极难自己发现，所以 VimEnter 报一次。
+local function check_quick_maps()
+  local lost = {}
+  local g = vim.fn.maparg('g', 'n', false, true)
+  if type(g) ~= 'table' or not (g.desc or ''):find('^快跳：') then
+    lost[#lost + 1] = 'g'
+  end
+  if QUICK.digits then
+    for d = 0, 9 do
+      local m = vim.fn.maparg(tostring(d), 'n', false, true)
+      if type(m) ~= 'table' or not (m.desc or ''):find('^快跳：') then
+        lost[#lost + 1] = tostring(d)
+      end
+    end
+  end
+  if #lost > 0 then
+    vim.notify('[space_jump] 快跳键在 n 模式下被其它映射覆盖：' .. table.concat(lost, ' '),
+      vim.log.levels.WARN)
+  end
+end
+
+vim.api.nvim_create_autocmd('VimEnter', { once = true, callback = check_quick_maps })
+M.check_quick_maps = check_quick_maps
+
+-- H / L：左右字段跳转（限当前行；整体只在当前页内有效）
+local function jump_dir(dir)
+  local pat = vim.fn.getreg('/')
+  if pat == '' and last_pat then pat = last_pat; vim.fn.setreg('/', pat) end
+  if pat == '' then return end
+  search_next_line(dir, pat)
+end
+
+-- J / K：纵向字段跳转，只限当前页（w0..w$）。沿方向找第一个含匹配的行，
+-- 落在与当前字段列最接近的匹配上（优先同列）。核心计算见 vertical_target()。
+local function jump_vertical(dir, pat)
+  local cur = vim.api.nvim_win_get_cursor(0)
+  local s = match_at_cursor(pat)
+  if s then cur = { cur[1], s } end          -- 光标在匹配上：以其起始列对齐
+  local top, bot = vim.fn.line('w0'), vim.fn.line('w$')
+  local target, ranges = vertical_target(cur, dir, pat, top, bot)
+  if target then
+    vim.api.nvim_win_set_cursor(0, target)
+    hl_flash(vim.api.nvim_get_current_buf(), ranges)   -- ★ 一次性高亮整页字段（100ms）
+    return true
+  end
+  return false
+end
+
+local function jump_vert(dir)
+  local pat = vim.fn.getreg('/')
+  if pat == '' and last_pat then pat = last_pat; vim.fn.setreg('/', pat) end
+  if pat == '' then return end
+  jump_vertical(dir, pat)
+end
+
+vim.keymap.set({ 'n', 'v' }, 'L', function() jump_dir(1) end,
+  { desc = '向右字段跳转（限当前行/当前页）' })
+vim.keymap.set({ 'n', 'v' }, 'H', function() jump_dir(-1) end,
+  { desc = '向左字段跳转（限当前行/当前页）' })
+vim.keymap.set({ 'n', 'v' }, 'J', function() jump_vert(1) end,
+  { desc = '向下纵向字段跳转（限当前页，可回绕）' })
+vim.keymap.set({ 'n', 'v' }, 'K', function() jump_vert(-1) end,
+  { desc = '向上纵向字段跳转（限当前页，可回绕）' })
+
+-- ===== n / N：跳转历史栈 =====
+--   'N' ：跳到更早的起点记录（类似 <C-o>）
+--   'n' ：跳到更新的记录（类似 <C-i>）
+--   ␣ 命令框 <CR>/空格 确认跳转、g[ch] 与 [N]<CR> 都只把“起点”压入 back
+--   每次跳转清空 fwd；N/n 在 back/fwd 间弹栈，栈空/到底时为空操作（禁用原生 n/N）
+--   每个 nvim 窗口（:vnew / :tnew / term 终端等）拥有独立栈，新窗口为空、不继承
+
+vim.keymap.set({ 'n', 'v' }, 'N', function() hist_goto(-1) end,
+  { desc = '跳到更早的跳转记录（边界为空操作）' })
+vim.keymap.set({ 'n', 'v' }, 'n', function() hist_goto(1) end,
+  { desc = '跳到更新的跳转记录（边界为空操作）' })
+
+
+
+
+-- ===== <leader>h：点亮搜索栈高亮（原生 hlsearch）=====
+--   复用 ␣ 命令模式的点亮方式：command() 进入命令模式即 vim.o.hlsearch = true，
+--   直接显示出 @/ 搜索栈里的 pattern；这里只点亮、不覆盖 @/（不取光标下单词）
+local function hl_on()
+  if vim.fn.getreg('/') == '' then return end   -- 搜索栈为空：无高亮可开
+  vim.o.hlsearch = true                         -- 复用 command() L249：进入命令模式即点亮
+  vim.v.hlsearch = 1                            -- 强制点亮（:nohlsearch 之后也能恢复）
+  vim.cmd('redraw')                             -- 选项/变量变更不触发重绘：立即刷新
+end
+
+vim.keymap.set({ 'n', 'v' }, '<leader>h', hl_on,
+  { desc = '点亮搜索栈高亮（@/ 已有 pattern，不覆盖 @/）' })
+
+-- ===== :S pattern：字面量搜索（等价原「搜索模式」）=====
+--   原 ␣ 里 'pattern' s 搜索模式已删除，搜索迁移到命令模式。
+--   注意：:s 是 Vim 内置替换命令，且用户命令名不能小写，故用大写 :S；
+--   pattern 经 to_vimpat() 字面量转义 + smartcase，与空格跳转同一套匹配；
+--   只做全局高亮、光标不动；可接空格（:S foo bar 匹配含空格的字面文本）。
+vim.api.nvim_create_user_command('S', function(opts)
+  local text = opts.args
+  if text == '' then return end
+  local pat = to_vimpat(text)
+  if pat == '' then return end
+  last_pat = pat                                    -- 登记续跳 pattern
+  vim.fn.setreg('/', pat)                           -- 压入搜索栈（/ 寄存器）
+  vim.o.hlsearch = true
+  vim.v.hlsearch = 1                                -- 强制点亮（:nohlsearch 之后也能恢复）
+  pcall(vim.cmd, 'redraw')
+end, { nargs = '+', desc = '字面量搜索：:S pattern（全局高亮，光标不动）' })
+
+
+
+
+
+-- v: 进入 visual（字符）模式并进入跳转模式
+map('n', 'v', 'v ', { remap = true, desc = '进入 visual 并进入跳转模式' })
+
+-- .v（<leader>v）: 进入 visual-line 模式并进入跳转模式
+--   · n 模式下按 `.v`（leader 是 `.`）：先选中当前行，再直接进入 ␣ 跳转流程；
+--     跳转时保持可视模式、光标落到跳转目标，所以「锚点行 → 落点」整段保持选中，
+--     可直接 d / c / y 等操作。
+--   · 不用 'V ' 字符串 RHS：字符串需要 remap 才能让 ␣ 命中可视模式的 ␣ 映射，
+--     而 remap 会把 RHS 里的 V 也交给 normal 模式映射（paste.lua 把 n 模式的 V 绑成了粘贴）。
+--     这里直接 normal! V 进入可视行模式，再直接调 command()，两头都绕开映射解析。
+--   · 不支持计数（3.v）：数字键已被 [N]<CR> 页内快跳的收集器截走，计数走不到这里。
+map('n', '<leader>v', function()
+  vim.cmd('normal! V')                        -- 直接进可视行模式（不动光标）
+  command()
+end, { desc = '进入 visual-line 模式并进入空格跳转（跳完选区保留：锚点行→落点）' })
+
+return M
+
+
+
+
+
+-- ══════════════════════════════════════════════════════════════════════
+-- 工具工作原理与功能说明
+-- ══════════════════════════════════════════════════════════════════════
+-- 这是一个「空格驱动的字段跳转（空格跳转）」模块，注册的映射有：
+--   ␣(空格) / .v / g[ch] / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S
+--
+-- ── 核心概念 ──────────────────────────────────────────────
+-- · 字段：由当前 pattern 在文本中匹配到的一段区间。用户输入一律先经
+--   to_vimpat() 做字面量转义（元字符加反斜杠、\X 还原为字面 X）并按 smartcase
+--   加 \c / \C 前缀（全小写忽略大小写，含大写严格匹配），保证按字面匹配而不是当
+--   正则用。
+-- · pattern 存储：统一写入 @/ 寄存器（搜索栈），并同步登记到模块内
+--   last_pat 变量；即使 @/ 被其他操作覆盖，L/H/J/K 仍能按 last_pat 续跳。
+-- · 匹配区间一律用字节坐标 [start, end)（0 基列），与 Vim 光标列一致，
+--   避免中文等多字节字符的字节/字符索引错位。
+-- · 高亮统一复用 Search 高亮组，视觉上与原生搜索一致；字段高亮 100ms
+--   后自动清除（hl_flash 用代际计数防止旧延迟误清新高亮）。
+--
+-- ── 各映射工作原理 ────────────────────────────────────
+-- 1) ␣(空格) → command()：页内 inner word 标签跳转
+--    · 按 ␣ 时固定页范围（w0..w$）：扫描页内每行的 inner word（范围与 Vim ciw/yiw
+--      一致：用 Neovim 内置 charclass()（mb_get_class）按字符 class 分段；空白 class 0
+--      不单独贴标签，只作补宽填充；CJK/emoji 各自 class 单独分段）。
+--    · 匹配单元：把 inner word 贪心合并成显示宽度 >= 2 格的单元（沿用原策略）：
+--      不足 2 格的段吸收后面的段（可跨空白/标点/相邻词）直到宽度 >= 2；
+--      行尾仍不足 2 格的丢弃。
+--      例：a.b → `a.`；x=11 → `x=` 与 `11`；foo.bar → `foo` 与 `.bar`。
+--    · 标签：每个单元开头用 virt_text inline 插入标签（SpaceJumpLabel：粉底黑字），
+--      光标所在 inner word 不贴标签。当前行（光标行）单元优先分配 A-Z（26 个单大写
+--      字母，从左到右）；其余（含当前行超出 26 个的部分）按页内顺序分配 aa..zz
+--      （26×26 = 676 个）。
+--    · 选键：阻塞 getcharstr 读键；单个 A-Z 直接跳；小写字母：输入首字母后只重绘
+--      显示该首字母匹配的候选标签的第二个字符，再输入第二个字母跳转；Esc/C-c
+--      或无效键取消（清除标签、原地不动）。
+--    · 跳转与收尾：光标落到单元起始列（不压 jumplist）；起点压入跳转栈（n/N 可往返）；
+--      单元文本（去尾部补宽空白）经 to_vimpat() 写入 @/ + last_pat，方便 L/H/J/K 续跳；
+--      结束不留高亮（nohlsearch）。
+--    · 可视模式下不退出可视：标签直接盖在选区上，跳完用 nvim_win_set_cursor 移动
+--      游标端，选区保留。
+--
+-- 2) L / H → jump_dir() → search_next_line()：行内左右字段跳转
+--    · 只扫光标所在行：列出本行全部匹配（字节区间），光标在某匹配内时
+--      以该匹配的结束/起始列作锚点，否则以光标列 ±1 作锚点找下一个；
+--      回绕遵循 wrapscan（w 标志）。
+--    · 跳转后 hl_line_matches() 高亮本行全部匹配（100ms 自动清除）。
+--
+-- 3) J / K → jump_vert() → jump_vertical()：页内纵向字段跳转
+--    · 只限当前页（w0..w$）：沿方向逐行找第一个含匹配的行，落在与当前
+--      字段列最接近的匹配上（光标在匹配上时以其起始列对齐）；越出页顶/
+--      页底回绕到另一侧，一圈（页内行数 n 次）内必覆盖全部。
+--    · 找落点同时顺手收齐整页匹配区间，落点确定后一次性 hl_flash 高亮
+--      整页（省掉 hl_page_matches 的第二次全页扫描）。
+--
+-- 4) g[ch] → quick_g() → quick_jump()：行内快跳（限当前行）
+--    · 触发：在 n/v 模式按 `g` 再按一个特殊字符，立刻跳转，无需 ␣ 确认 ——
+--      `g}` 跳到本行最近的 `}`，`g;` 跳到本行最近的 `;`。
+--    · 只吃一个字符；按下的不是特殊字符时，把 g + 该键原样交还 Vim（有
+--      对应映射则整段走映射，否则原生执行），所以 gg / gj / gk / gd / gv
+--      等 g 序列不受影响。Esc/C-c 取消。
+--    · 例外：`gg` 仍按原生语义跳（带计数则第 [count] 行），但会把跳转起点
+--      压入跳转栈（与 ␣ 跳转一致，n/N 可往返）；原生 `G` 同理（见 4c）。
+--    · 特殊字符集不再注册单键映射，`!` `@` `#` ... 这些键恢复原生行为；
+--      代价是 g 后的这些字符优先当跳转，个别原生 g 命令（g_ g$ g^ g* g#
+--      g; g, g@ g& g? 等）被让位。
+--    · 落点：本行内离光标最近的一处（光标所在那处跳过）；跳完
+--      hl_line_matches() flash 本行全部匹配，pattern 写入 @/ + last_pat
+--      （H/L 可续跳）；不压 jumplist，跳转起点压入跳转栈（n/N 可返回）。
+--    · 复用：to_vimpat() 转义、scan_line() 扫本行、hl_line_matches() 高亮。
+--
+-- 4b) [N]<CR> → quick_collect() → quick_jump_page()：页内快跳（限当前页）
+--    · 触发：在 n/v 模式按 `数字`（可连按多位）再按 <CR> 确认 ——
+--      `1<CR>` 跳到本页（w0..w$）离光标最近的 `1`，范围与 ␣ 跳转模式一致。
+--    · 输入期用阻塞 getcharstr 逐键收集，<CR> 确认、Esc/C-c 取消；若按下
+--      不可收集的键，则把已收集字符 + 该键原样交还 Vim（feedkeys 前置插入
+--      保序），若该序列是 leader / [ ] 等前缀映射则整段走映射，保证原生
+--      语义（含 [N]j / [N]G 的计数）不被破坏。
+--    · `,` `.` 是前缀（`<` `>` 本身不触发快跳）：,,→< ,<→<< ..→> .>→>>。
+--    · 落点用 nearest_in_page()（与 ␣ 跳转模式同一套语义），跳完
+--      hl_page_matches() flash 本页全部匹配，pattern 写入 @/ + last_pat；
+--      跳转起点压入跳转栈（n/N 可返回）。
+--    · 触发键归属：数字若被后加载的单键映射覆盖，n 模式会静默失效。
+--      VimEnter 自检会 notify 出来，也可手动 :lua require('space_jump').check_quick_maps()。
+--
+-- 4c) G / gg → native_jump()：原生跳转也记栈
+--    · G（n/x 模式）：原生「末行 / 第 [count] 行」；gg（n/v 模式）：原生「首行 /
+--      第 [count] 行」。落点、折叠、计数、jumplist、可视模式选区扩展全部
+--      保持原生，只在光标真的移动后把起点压入跳转栈（与 ␣ 跳转共用同一套
+--      n/N 往返栈）。
+--    · gg 在 quick_g() 读到 `g` 时识别（直接调 native_jump('gg')），因此
+--      「快按 gg」与「按 g 停顿后再按 g」两条路径行为一致。
+--    · 计数从 v:count 拼回原生序列（如 20G / 20gg），所以带计数的跳转
+--      也按原生落点落位并被记栈。
+--
+-- 4d) .v（<leader>v）→ normal! V + command()：可视行模式 + 空格跳转
+--    · n 模式下按 `.v`（leader 是 `.`）：先用 normal! V 选中当前行，再直接调
+--      command() 跑 ␣ 跳转流程，跳转时保持可视模式、光标落到跳转目标，
+--      所以「锚点行 → 落点」整段保持选中，可直接 d / c / y / > 等操作。
+--    · 用 normal! V + 直接调 command() 是为了绕开映射解析：paste.lua 把 n
+--      模式的 V 绑成了粘贴，字符串 RHS 'V ' 一 remap 就会变成粘贴。
+--    · 不支持计数：数字键已被 4b) 的页内快跳收集器截走。
+--
+-- 5) n / N：跳转历史栈（替代原来的单 prev 两点往返）
+--    · 只记「起点」不记落点，记录为 {buffer, 行, 列}；back 栈供 N 更早，
+--      fwd 栈供 n 更新。新跳转丢弃 fwd 前进分支（与 <C-o><C-i> 一致）。
+--    · 每个 nvim 窗口（原窗口 / :vnew / :tnew / term 终端窗口等）拥有独立栈：
+--      栈按窗口 id 惰性创建，新窗口首次访问即为空，不继承任何其它窗口的栈；
+--      窗口关闭时其栈被清理。
+--    · 例：依次 1→3→4→6 后 back = [1,3,4]；N 依次回到 4、3、1（同时把
+--      6、4、3 压入 fwd），到底后 N 空操作；n 再沿 3、4、6 前进。
+--    · 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。
+--    · ␣ 跳转、g[ch] / [N]<CR> 快跳、原生 G / gg 都会记录起点；起点与当前
+--      光标相同（没有真正移动）时不压栈。
+--    · 调试：:SpaceJumpStack 打印当前窗口的 back/fwd 栈与最近压栈事件（操作名 + 位置）。
+--
+-- 7) <leader>h → hl_on()：点亮搜索栈高亮（原生 hlsearch）
+--    · 复用 ␣ 命令模式的点亮方式：仅设 hlsearch=true + v:hlsearch=1 +
+--      redraw，把 @/ 里已有的 pattern 高亮出来；只点亮、不覆盖 @/
+--      （不取光标下单词）；搜索栈为空（@/ == ''）时不动作。
+--
+-- 8) :S pattern → 字面量搜索（替代原 ␣ 里的 'pattern' s 搜索模式）
+--    · 原搜索后缀已删除，改用命令模式 :S。:s 是 Vim 内置替换且用户命令
+--      不能小写，故用大写 :S；pattern 经 to_vimpat() 字面量转义 + smartcase，
+--      只做全局高亮、光标不动；可接空格（:S foo bar 匹配含空格的字面文本）。
+--
+-- ── 关键设计点 ──────────────────────────────────────────────
+-- · 字段跳转不压 jumplist：只用 nvim_win_set_cursor 移动，适合在数据块
+--   里快速扫字段而不污染 Ctrl-O 历史。
+-- · 所有屏幕更新都配显式 redraw：setreg/hlsearch 等变更本身不触发重绘。
+-- · 高亮统一用 Search 组，与原生搜索视觉一致；临时高亮 100ms 后自清。
+-- · L/H/J/K 与 g[ch] / [N]<CR> 在 n、v 模式下共用同一套映射，可视模式下同样可用。
