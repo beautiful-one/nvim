@@ -275,11 +275,11 @@ end
 
 
 
-  -- -- 全模式：调整标签页顺序
-  -- for _, m in ipairs({ 'n', 'v', 'i', 't' }) do
-  --   map(m, '<C-h>', '<Cmd>tabmove -1<CR>', { desc = '当前标签页左移' })
-  --   map(m, '<C-l>', '<Cmd>tabmove +1<CR>', { desc = '当前标签页右移' })
-  -- end
+  -- -- 全模式：调整标签页顺序（只在当前区域内移动，不跨 nvim 区 / term 区）
+  for _, m in ipairs({ 'n', 'v', 'i', 't' }) do
+    map(m, '<C-h>', function() M.tab_move(-1) end, { desc = '当前标签页左移（仅本区内）' })
+    map(m, '<C-l>', function() M.tab_move(1) end, { desc = '当前标签页右移（仅本区内）' })
+  end
 
 
 
@@ -550,6 +550,23 @@ end
           return
         end
       end
+    end
+  end
+
+  -- 同区内移动当前标签页：只与相邻的同区标签页交换，跨区/到边界就不做
+  function M.tab_move(dir) -- dir = 1 右移 / -1 左移
+    local cur    = vim.fn.tabpagenr()
+    local total  = vim.fn.tabpagenr('$')
+    local target = cur + dir
+    if target < 1 or target > total then return end
+    if tab_group(cur) ~= tab_group(target) then return end
+
+    local was_term = vim.api.nvim_get_mode().mode:sub(1, 1) == 't'
+    if was_term then vim.cmd('stopinsert') end
+    vim.cmd(dir > 0 and 'tabmove +1' or 'tabmove -1')
+    if was_term then
+      local buf = vim.api.nvim_get_current_buf()
+      if vim.bo[buf].buftype == 'terminal' then vim.cmd('startinsert') end
     end
   end
 

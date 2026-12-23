@@ -1,16 +1,25 @@
+-- 用户层
+-- 约定, 1. 按下空格进入的命令模式为跳转模式;
+-- 2. 包裹在{}中的内容有特殊含义或特定称谓,即代替中文中""的作用, 如{空格}代表一个空格字符,
+-- 3. 对于按下空格后待输入的两个参数按顺序记为{参数1}{参数2}
+
+
+
 -- ~/.config/nvim/lua/space_jump.lua
 -- ␣(空格)：空格跳转 —— 从 small_alter.lua 独立出来的模块
--- 注册映射：␣ / .v / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S；CmdlineChanged 实时预览 autocmd
+-- 注册映射：␣ / f. / f, / .v / [N]<CR> / G / gg / L / H / J / K / n / N；命令 :S；CmdlineChanged 实时预览 autocmd
 
 -- ===== ␣(空格)：空格跳转 =====
 --   ␣   ：空格跳转；直接输入 1-2 个非空白字符（不包 '）
 --         · 1 或 2 个字符：实时跳到页内离光标最近的匹配字段（不压 jumplist）
---         · '.' 通配所有特殊非空白字符（! @ # $ % ^ & * ( ) - _ = + { } [ ] ; : ' " , . / ? \ < >）
+--         · ';' 通配所有特殊非空白字符（! @ # $ % ^ & * ( ) - _ = + { } [ ] ; : ' " , . / ? \ < >）
 --         · 输入后再按一个空格 = 空格/行末锚点（\ze\%(\s\|$\)）：只匹配「行末或后跟空格的该字符」——
 --           如 `}` + 空格 只匹配行末的 `}` 或后面紧跟空格的 `}`，
 --           不匹配 printf("}") 中间的 `}`（后面跟的是 "，既非空白也非行末）
---         · 第一个字符是空格：既向前（后跟空白/行末）又向后（前有空白/行首）匹配
---         · ` .`（空格+'.'）与 `..` 为空操作；`. `（'.'+空格）只匹配行末锚点（不匹配后跟空白的特殊字符）
+--         · 第一个字符是空格：向后（前有空白/行首）+ 向前（后跟行中空白，行末不算）匹配；首空格不可视为行末锚点
+--         · `; `（';'+空格）只匹配行末锚点（行尾多余空白也算行末）；`;;` 匹配连续 >=2 个 DOT_CHARS 整体
+--         · 第一参数为 '.'：立即在页内每行行末（行尾空白之前）盖跳转标签（无空白字符的行不贴；标签先去 ';' 的单字符，用完后追加 ';'+这些单字符，如 ;a ;b ... ;1 ;! ...）；其后追加任何参数均忽略
+--         · 第一参数为 ','：立即在页内每行行首（首个非空白字符处，overlay 覆盖首个字符）盖跳转标签；其余规则同 '.'（排除空白行、同套标签组合、忽略后续参数）
 --         · 收尾（进入标签阶段）条件：恰好 2 个字符（无空格），或带了空格锚点 ——
 --           页内匹配字段以 Search 高亮，在除最近匹配（光标所在）外的每个匹配字段后的
 --           一个字符上用标签覆盖（a-z → A-Z → 0-9 → 标点，不含 ] 和 }；粉色底黑字）；
@@ -22,14 +31,15 @@
 --   ␣ / [N]<CR> / G / gg 跳完把起点压入跳转栈（n/N 可往返）
 --   .v  ：可视行模式 + 空格跳转（先 V 选中当前行，再走 ␣ 流程；跳完选区仍保留）
 --   L/H   ：左右字段跳转（限当前行）；J/K：纵向字段跳转（限当前页，可回绕）
+--   f. / f,：n/v 模式下直接显示行末/行首跳转标签（不进入命令模式）；随后进入隐形匹配模式，按键只作用于标签，按错/跳转/取消后退出
 local map = vim.keymap.set
 local META = '[%.%*%[%]\\%^%$~/]'
 
--- ␣ 输入框里 '.' 的通配字符：所有特殊非空白字符（空格仍由锚点处理）
+-- ␣ 输入框里 ';' 的通配字符：所有特殊非空白字符（空格仍由锚点处理）
 local DOT_CHARS = {
   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '-', '_', '=',
   '+', '{', '}', '[', ']', ';', ':', "'", '"', ',', '.', '/', '?',
-  '\\', '<', '>',
+  '\\', '<', '>', '`', '~', '|'
 }
 local DOT_WILDCARD = (function()
   local out = {}
@@ -42,9 +52,14 @@ local DOT_WILDCARD = (function()
   end
   return '[' .. table.concat(out) .. ']'
 end)()
+local DOT_RUN = DOT_WILDCARD .. '\\{2,}'   -- 连续 >=2 个 DOT_CHARS 视作一个整体
 local ANCHOR_AFTER  = '\\ze\\%(\\s\\|$\\)'
-local ANCHOR_BEFORE = '\\%(\\s\\|^\\)\\@<='
-local ANCHOR_EOL    = '\\ze$'
+-- 首个参数为空格时：
+--   前界：前有空白/行首（用 \zs 而非 \@<=：避免 matchstrpos(start) 下 ^ 误命中起始位置）
+--   后界：后跟空白，但该空白不能是行末多余空白（行末首个空白算行末锚点，首空格不可视为行末锚点）
+local ANCHOR_BEFORE   = '\\%(\\s\\|^\\)\\zs'
+local ANCHOR_AFTER_WS = '\\ze\\s\\%(\\s*$\\)\\@!'
+local ANCHOR_EOL      = '\\ze\\s*$'   -- 行末：行末第一个空白字符也算行末（兼容行尾多余空白）
 
 local M = {}   -- 对外暴露的调试接口（require 时返回）
 
@@ -72,7 +87,7 @@ local function to_vimpat(s)
   return (s:find('%u') and '\\C' or '\\c') .. pat
 end
 
--- 与 to_vimpat 相同，但未转义的 '.' 通配 DOT_WILDCARD（所有特殊非空白字符）
+-- 与 to_vimpat 相同，但未转义的 ';' 通配 DOT_WILDCARD（所有特殊非空白字符；'.' 按字面量转义）
 local function to_vimpat_dot(s)
   local out, i = {}, 1
   while i <= #s do
@@ -81,7 +96,7 @@ local function to_vimpat_dot(s)
       local n = s:sub(i + 1, i + 1)
       out[#out + 1] = n:find(META) and ('\\' .. n) or n
       i = i + 2
-    elseif c == '.' then
+    elseif c == ';' then
       out[#out + 1] = DOT_WILDCARD
       i = i + 1
     else
@@ -96,16 +111,16 @@ end
 
 -- 锚点包装：
 --   · 输入含空格（非开头）：向前匹配（后跟空白/行末），保持原行为
---   · 第一个字符是空格：既向前（后跟空白/行末）又向后（前有空白/行首）匹配
---   · '.' + 空格：只组合行末锚点（不匹配后跟空白的特殊字符）
+--   · 第一个字符是空格：向后（前有空白/行首）+ 向前（后跟行中空白，行末不算）匹配；首空格不可视为行末锚点
+--   · ';' + 空格：只组合行末锚点（兼容行尾多余空白；不匹配行中后跟空白的特殊字符）
 local function anchor_pat(pat, raw, ptext)
   if pat == '' then return pat end
   local has_space  = raw:find(' ') ~= nil
   local lead_space = raw:match('^ ') ~= nil
   if lead_space then
-    return ANCHOR_BEFORE .. pat .. '\\|' .. pat .. ANCHOR_AFTER
+    return ANCHOR_BEFORE .. pat .. '\\|' .. pat .. ANCHOR_AFTER_WS
   elseif has_space then
-    if ptext == '.' then return pat .. ANCHOR_EOL end
+    if ptext == ';' then return pat .. ANCHOR_EOL end
     return pat .. ANCHOR_AFTER
   end
   return pat
@@ -119,7 +134,7 @@ local function match_in_text(text, pat, col)
     if m[2] < 0 then return nil end
     if col >= m[2] and col < m[3] then return m[2], m[3] end
     if m[2] > col then return nil end
-    from = m[2] + 1
+    from = math.max(m[3], m[2] + 1)
   end
 end
 
@@ -151,7 +166,7 @@ local function nearest_in_page(pat, ref, top, bot)
         local d = math.abs(r - ref[1]) * 1000000 + math.abs(m[2] - ref[2])
         if not best_d or d < best_d then best, best_d = { r, m[2] }, d end
       end
-      from = m[2] + 1
+      from = math.max(m[3], m[2] + 1)
     end
   end
   return best or ref_hit
@@ -196,7 +211,7 @@ local function hl_page_matches(pat)
       local ok, m = pcall(vim.fn.matchstrpos, text, pat, from)
       if not ok or m[2] < 0 then break end
       out[#out + 1] = { r, m[2], m[3] }
-      from = m[2] + 1
+      from = math.max(m[3], m[2] + 1)
     end
   end
   hl_flash(buf, out)
@@ -210,7 +225,7 @@ local function scan_line(text, pat)
     local ok, m = pcall(vim.fn.matchstrpos, text, pat, from)
     if not ok or m[2] < 0 then break end
     out[#out + 1] = { m[2], m[3] }
-    from = m[2] + 1
+    from = math.max(m[3], m[2] + 1)
   end
   return out
 end
@@ -265,13 +280,63 @@ local S = nil
 -- ── 跳转历史栈（n / N 往返）──────────────────────────────────
 -- 每个 nvim 窗口（原窗口 / :vnew / :tnew / term 终端窗口等）拥有独立的
 -- 历史栈：栈按窗口 id 惰性创建，新窗口首次访问即为空，不继承任何其它窗口的栈。
--- 只记录「跳转起点」，不记录落点；每条记录为 {buffer, 行(1 基), 列(0 基)}。
+-- 只记录「跳转起点」，不记录落点；每条记录为 {buffer, 行(1 基), 列(0 基), mark=extmark id}。
+-- 位置用 extmark 锚定在原文上：跳转后若文本增删（如在跳转落点处追加字符），
+-- 起点会随原文一起移动，n/N 回到的是原来的相对位置而不是旧的绝对行列。
 --   back：更早方向（N 取栈顶）    fwd：更新方向（n 取栈顶）
 -- 每次跳转把起点压入 back 并清空 fwd；N 从 back 弹到 fwd，n 从 fwd 弹回 back。
 -- 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。
 local JMAX = 200
 local stacks = {}       -- winid -> { back = {...}, fwd = {...}, log = {...} }
-local pending_visual = {}   -- winid -> { pos = {buf,row,col}, src = ... }
+local pending_visual = {}   -- winid -> { pos = {buf,row,col,mark}, src = ... }
+
+-- 位置锚点命名空间：栈里的位置都用 extmark 记录，文本编辑时自动跟着移动
+local pos_ns = vim.api.nvim_create_namespace('SpaceJumpPos')
+
+-- 把 {buf,row,col} 变成带 extmark 的位置；right_gravity 让「在光标处插入」
+-- （如 i 插入到当前字符前）时标记仍留在原字符上
+local function make_pos(buf, row, col)
+  local pos = { buf, row, col }
+  if vim.api.nvim_buf_is_valid(buf) then
+    local ok, id = pcall(vim.api.nvim_buf_set_extmark, buf, pos_ns, row - 1, col, {
+      right_gravity = true,
+      strict = false,
+    })
+    if ok then pos.mark = id end
+  end
+  return pos
+end
+
+-- 外部传入/新建的裸位置补上 extmark；已经是带 mark 的位置则原样返回
+local function ensure_pos(p)
+  if p.mark then return p end
+  return make_pos(p[1], p[2], p[3])
+end
+
+-- 丢弃位置的 extmark（条目弹出/清空时调用，避免残留）
+local function drop_pos(p)
+  if p and p.mark then
+    pcall(vim.api.nvim_buf_del_extmark, p[1], pos_ns, p.mark)
+    p.mark = nil
+  end
+end
+
+-- 取位置的当前实际 {buf,row,col}：extmark 有效时用它的最新位置（随文本编辑更新），
+-- 否则回退到记录时的绝对行列（如缓冲区已被删除）
+local function resolve_pos(p)
+  if p.mark and vim.api.nvim_buf_is_valid(p[1]) then
+    local ok, m = pcall(vim.api.nvim_buf_get_extmark_by_id, p[1], pos_ns, p.mark, {})
+    if ok and m and m[1] then
+      return { p[1], m[1] + 1, m[2] }
+    end
+  end
+  return { p[1], p[2], p[3] }
+end
+
+-- 丢弃一整个位置列表（清空 fwd/关窗口时清理 extmark）
+local function drop_all(list)
+  for _, p in ipairs(list) do drop_pos(p) end
+end
 
 -- 取当前窗口的栈；首次访问该窗口时创建空栈（不复制任何其它窗口的状态）
 local function get_stack()
@@ -290,6 +355,13 @@ vim.api.nvim_create_autocmd('WinClosed', {
   callback = function(args)
     local win = tonumber(args.match)
     if win then
+      local st = stacks[win]
+      if st then
+        drop_all(st.back)
+        drop_all(st.fwd)
+      end
+      local p = pending_visual[win]
+      if p then drop_pos(p.pos) end
       stacks[win] = nil
       pending_visual[win] = nil
     end
@@ -302,8 +374,11 @@ local function cur_pos()
   return { vim.api.nvim_get_current_buf(), c[1], c[2] }
 end
 
+-- 比较两个位置：按解析后的当前位置比较（extmark 会随文本编辑变化）
 local function same_pos(a, b)
-  return a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+  if not a or not b then return false end
+  local ra, rb = resolve_pos(a), resolve_pos(b)
+  return ra[1] == rb[1] and ra[2] == rb[2] and ra[3] == rb[3]
 end
 
 -- 记录最近压栈事件（当前窗口）：{ {src=操作名, pos=位置}, ... }
@@ -315,12 +390,22 @@ end
 
 -- 压入当前窗口的回退栈（与栈顶相同则不重复）；返回是否真的入栈
 local function push_back(pos, src)
+  pos = ensure_pos(pos)
   local back = get_stack().back
-  if #back > 0 and same_pos(back[#back], pos) then return false end
+  if #back > 0 and same_pos(back[#back], pos) then
+    drop_pos(pos)
+    return false
+  end
   back[#back + 1] = pos
-  if #back > JMAX then table.remove(back, 1) end
+  if #back > JMAX then drop_pos(table.remove(back, 1)) end
   if src then log_push(src, pos) end
   return true
+end
+
+-- 清空前进分支（丢弃条目的 extmark）
+local function clear_fwd(st)
+  drop_all(st.fwd)
+  st.fwd = {}
 end
 
 -- 一次跳转：把起点压入 back，落点不入栈；新跳转丢弃前进分支。
@@ -328,7 +413,7 @@ end
 local function record_jump(origin, src)
   if not origin or same_pos(origin, cur_pos()) then return end
   push_back(origin, src)
-  get_stack().fwd = {}
+  clear_fwd(get_stack())
 end
 
 -- 进入 visual 模式时先挂起起点：只有真正离开起点（光标 != 起点）时才压入 back。
@@ -339,15 +424,20 @@ local function flush_visual_entry(win)
   local p = pending_visual[win]
   if not p then return end
   pending_visual[win] = nil
-  if same_pos(p.pos, cur_pos()) then return end
+  if same_pos(p.pos, cur_pos()) then
+    drop_pos(p.pos)
+    return
+  end
   if push_back(p.pos, p.src) then
-    get_stack().fwd = {}
+    clear_fwd(get_stack())
   end
 end
 
 -- 供 Esc 等「回到起点」的收尾逻辑调用：直接丢弃挂起的 visual 起点，不压栈
 function M.discard_visual_entry(win)
   win = win or vim.api.nvim_get_current_win()
+  local p = pending_visual[win]
+  if p then drop_pos(p.pos) end
   pending_visual[win] = nil
 end
 
@@ -365,13 +455,15 @@ end
 
 -- 跳到某位置（可跨 buffer；条目失效则返回 false，无副作用）
 local function goto_hist(pos)
-  if not vim.api.nvim_buf_is_valid(pos[1]) then return false end
-  if vim.api.nvim_get_current_buf() ~= pos[1] then
-    if not pcall(vim.api.nvim_win_set_buf, 0, pos[1]) then return false end
+  local p = resolve_pos(pos)                       -- 取 extmark 的当前实际位置
+  local buf, row0, col0 = p[1], p[2], p[3]
+  if not vim.api.nvim_buf_is_valid(buf) then return false end
+  if vim.api.nvim_get_current_buf() ~= buf then
+    if not pcall(vim.api.nvim_win_set_buf, 0, buf) then return false end
   end
-  local row = math.max(1, math.min(pos[2], vim.api.nvim_buf_line_count(pos[1])))
-  local text = vim.api.nvim_buf_get_lines(pos[1], row - 1, row, false)[1] or ''
-  local col = math.max(0, math.min(pos[3], #text > 0 and #text - 1 or 0))
+  local row = math.max(1, math.min(row0, vim.api.nvim_buf_line_count(buf)))
+  local text = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ''
+  local col = math.max(0, math.min(col0, #text > 0 and #text - 1 or 0))
   pcall(vim.api.nvim_win_set_cursor, 0, { row, col })
   return true
 end
@@ -384,22 +476,26 @@ local function hist_goto(dir)
   while #src > 0 do
     local target = src[#src]
     local cur = cur_pos()
+    local moved = not same_pos(cur, target)
     if goto_hist(target) then
       src[#src] = nil                            -- 弹出
-      if not same_pos(cur, target) then          -- 起点 == 落点：不压入对侧栈
+      if moved then                              -- 起点 == 落点：不压入对侧栈
         local dst = (dir < 0) and st.fwd or st.back
-        dst[#dst + 1] = cur
-        if #dst > JMAX then table.remove(dst, 1) end
+        dst[#dst + 1] = make_pos(cur[1], cur[2], cur[3])
+        if #dst > JMAX then drop_pos(table.remove(dst, 1)) end
       end
+      drop_pos(target)
       return
     end
     src[#src] = nil                              -- 丢弃失效条目
+    drop_pos(target)
   end
 end
 
 -- ── 调试：查看当前跳转栈 ──────────────────────────────────
 local function fmt_pos(p)
-  return string.format('%d:%d', p[2], p[3])
+  local r = resolve_pos(p)
+  return string.format('%d:%d', r[2], r[3])
 end
 
 local function fmt_stack(t)
@@ -429,7 +525,8 @@ end
 function M.record_visual_entry(src)
   local win = vim.api.nvim_get_current_win()
   flush_visual_entry(win)
-  pending_visual[win] = { pos = cur_pos(), src = src or 'visual' }
+  local c = cur_pos()
+  pending_visual[win] = { pos = make_pos(c[1], c[2], c[3]), src = src or 'visual' }
 end
 
 -- 离开 visual 时结算挂起的 visual 起点（位置相同则不压栈）
@@ -530,8 +627,20 @@ end
 local label_ns = vim.api.nvim_create_namespace('SpaceJumpLabel')
 vim.api.nvim_set_hl(0, 'SpaceJumpLabel', { bg = '#FF69B4', fg = '#000000', bold = true })
 local LABELS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-  .. ";,./'\\-=[`"
-  .. '!@#$%^&*()_+{|:"<>?~'
+  .. ";,./'\\-=["
+  .. '!@#$%^&*()_+{|:"<>?'
+
+-- 行首/行末标签：单字符标签中去掉 ';'；用完后追加 ';'+这些单字符（;a ;b ... ;1 ;! ...）
+local LINE_LABELS = (LABELS:gsub(';', ''))
+
+-- 第 i 个行首/行末标签（1 基）
+local function nth_label(i)
+  local n = #LINE_LABELS
+  if i <= n then return LINE_LABELS:sub(i, i) end
+  local j = i - n - 1
+  if j < 0 or j >= n then return nil end
+  return ';' .. LINE_LABELS:sub(j + 1, j + 1)
+end
 
 -- 清掉当前缓冲区的标签/高亮
 local function clear_labels()
@@ -612,17 +721,116 @@ local function label_stage(pat)
   return 'noop'                                         -- 非标签字符：空操作
 end
 
+-- 行首/行末标签：在有非空白字符的行上盖标签（排除空行/纯空白行）；
+--   kind='end'  ：行末（行尾空白之前），inline 插在字符后；
+--   kind='start'：行首（首个非空白字符处），overlay 直接覆盖首个字符。
+-- 标签先用去掉 ';' 的现有单字符标签，用完后用 ';'+这些单字符（;a ;b ... ;1 ;! ...）。
+-- 返回 { 标签字符串 → {行, 目标列} }
+local function draw_line_labels(kind, top, bot)
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_clear_namespace(buf, label_ns, 0, -1)
+  top = top or vim.fn.line('w0')
+  bot = bot or vim.fn.line('w$')
+  local pat = (kind == 'end') and '\\S\\ze\\s*$' or '\\S'
+  local labels, cnt = {}, 0
+  for r = top, bot do
+    local text = vim.api.nvim_buf_get_lines(buf, r - 1, r, false)[1] or ''
+    local m = vim.fn.matchstrpos(text, pat)
+    if m[2] >= 0 then                                -- 没有非空白字符的行不贴标签
+      local ch = nth_label(cnt + 1)
+      if not ch then break end                       -- 标签用尽
+      cnt = cnt + 1
+      local target_col = m[2]                        -- 行末:最后非空白字符; 行首:首个非空白字符
+      if kind == 'end' then
+        local label_col = m[3]                       -- 其后的位置（行尾空白之前）
+        vim.api.nvim_buf_set_extmark(buf, label_ns, r - 1, label_col, {
+          virt_text = { { ch, 'SpaceJumpLabel' } },
+          virt_text_pos = 'inline',
+        })
+      else
+        vim.api.nvim_buf_set_extmark(buf, label_ns, r - 1, target_col, {
+          virt_text = { { ch, 'SpaceJumpLabel' } },
+          virt_text_pos = 'overlay',
+          hl_mode = 'combine',
+        })
+      end
+      labels[ch] = { r, target_col }
+    end
+  end
+  return labels
+end
+
+-- 行首/行末标签阶段（第一参数为 '.' 行末 / ',' 行首）：画标签并等待标签键。
+-- 单字符标签直接匹配；双字符标签为 ';'+单字符（如 ;a），首键 ';' 不是单标签，按下后等第二键。
+-- 返回 'jump' / 'noop' / 'cancel' / nil
+local function line_stage(kind)
+  local labels = draw_line_labels(kind, S and S.page_top, S and S.page_bot)
+  pcall(vim.cmd, 'redraw')
+  if next(labels) == nil then
+    clear_labels()
+    return nil
+  end
+  local c = vim.fn.getcharstr()
+  if c == '\27' or c == '\3' then
+    clear_labels()
+    return 'cancel'
+  end
+  local chosen = c
+  if not labels[c] then
+    -- 首键不是单标签：看是否为双字符标签前缀（';'）
+    local has_prefix = false
+    for k in pairs(labels) do
+      if #k > 1 and k:sub(1, 1) == c then has_prefix = true; break end
+    end
+    if has_prefix then
+      local c2 = vim.fn.getcharstr()
+      if c2 == '\27' or c2 == '\3' then
+        clear_labels()
+        return 'cancel'
+      end
+      chosen = c .. c2
+    end
+  end
+  clear_labels()
+  local tgt = labels[chosen]
+  if tgt then
+    vim.api.nvim_win_set_cursor(0, { tgt[1], tgt[2] })
+    return 'jump'
+  end
+  return 'noop'
+end
+
 -- 把 @/、hlsearch、光标更新到当前输入；返回 (模式, 用于提示的 pattern)
 -- 空格跳转：直接输入 1-2 个非空白字符（不包 '）：
 --   · 1 个字符（无空格）：实时跳到最近匹配，不画标签；
 --   · 恰好 2 个字符，或输入里带了空格（空格/行末锚点）：实时跳到最近匹配，并自动收尾
 --     （<CR>，cmdline 光标消失），然后 label_stage() 画标签并用 getcharstr 等标签键；
---   · '.' 通配所有特殊非空白字符；空格 = 空格/行末锚点（\ze\%(\s\|$\)）：
---     `}` + 空格 匹配行末或后跟空格的 `}`；第一个字符是空格时前后双向锚定；
---     ` .` 与 `..` 为空操作；`. ` 只匹配行末锚点；
+--   · ';' 通配所有特殊非空白字符；空格 = 空格/行末锚点（\ze\%(\s\|$\)）：
+--     `}` + 空格 匹配行末或后跟空格的 `}`；第一个字符是空格时向后（前有空白/行首）+ 向前（后跟行中空白，行末不算）双向锚定；
+--     `; ` 只匹配行末锚点（行尾多余空白也算行末）；`;;` 匹配连续 >=2 个 DOT_CHARS 整体；
+--   · 第一参数为 '.'：行末跳转（有非空白字符的行末盖标签；去 ';' 单标签用完后用 ';'+单标签组合；忽略其后追加字符）；
+--   · 第一参数为 ','：行首跳转（首个非空白字符处 overlay 覆盖标签；其余同 '.'）；
 --   · Esc = 取消。
 local function preview(raw)
   if not S then return end
+  -- ★ 第一参数为 '.'（行末）/ ','（行首）：行首/行末跳转；其后追加任何字符均无效
+  local c1 = raw:sub(1, 1)
+  if c1 == '.' or c1 == ',' then
+    if not S.line_edge then
+      S.line_edge = (c1 == '.') and 'end' or 'start'
+      vim.o.hlsearch = false
+      vim.fn.setreg('/', S.old_pat); vim.cmd('nohlsearch')
+      vim.api.nvim_win_set_cursor(0, S.origin)
+      S.found = true
+      S.base, S.base_pat = nil, nil
+      if not S.label_armed then
+        S.label_armed = true
+        vim.o.guicursor = ''
+        schedule_confirm(S, true)
+      end
+    end
+    return 'jump', ''
+  end
   local anchor  = raw:find(' ') ~= nil           -- 空格 = 空格/行末锚点（\ze\%(\s\|$\)），不再确认
   local ptext   = raw:gsub('%s', '')             -- 空白不进入 core pattern
   local n       = vim.fn.strchars(ptext)
@@ -634,14 +842,12 @@ local function preview(raw)
   end
 
   ptext = (n <= 2) and ptext or vim.fn.strcharpart(ptext, 0, 2)  -- 只取前 1-2 个字符
-  local lead_space = raw:match('^ ') ~= nil
-  -- 空操作组合：第一个空格 + '.'，或两个 '.'
-  if ptext == '..' or (lead_space and ptext:sub(1, 1) == '.') then
-    vim.fn.setreg('/', S.old_pat); vim.cmd('nohlsearch')
-    vim.api.nvim_win_set_cursor(0, S.origin); S.found = false
-    return 'jump', ''
+  local pat
+  if ptext == ';;' then
+    pat = DOT_RUN                                -- ★ 连续 >=2 个 DOT_CHARS 整体匹配（如 <<、>(")))）
+  else
+    pat = to_vimpat_dot(ptext)                   -- ★ 字面量转义；';' 通配所有特殊非空白字符
   end
-  local pat = to_vimpat_dot(ptext)               -- ★ 字面量转义；'.' 通配所有特殊非空白字符
   pat = anchor_pat(pat, raw, ptext)              -- ★ 空格锚点；首字符为空格时前后双向锚定
   vim.fn.setreg('/', pat)
   vim.o.hlsearch = true
@@ -785,10 +991,12 @@ vim.api.nvim_create_autocmd('CmdlineChanged', {
 --   空格跳转流程：
 --     ␣ → command()：直接输入 1-2 个非空白字符（不包 '）；
 --     1 个字符（无空格）：实时跳到最近匹配，不画标签；按 <CR> 确认；
+--     第一参数为 '.'：立即在页内每行行末（行尾空白之前）盖标签（无空白字符的行不贴；去 ';' 单标签用完后用 ';'+单标签组合），其后追加任何参数均忽略；
+--     第一参数为 ','：立即在页内每行行首（首个非空白字符处，overlay 覆盖首个字符）盖标签，其余同 '.'；
 --     输入 + 空格 = 空格/行末锚点：只匹配行末或后跟空格的该字符（如 `}` + 空格）；
---       第一个字符是空格时，同时匹配前有空白/行首与后跟空白/行末；
---     '.' 通配所有特殊非空白字符；带空格锚点时立即收尾（<CR>，cmdline 光标消失）；
---     ` .` 与 `..` 为空操作；`. ` 只匹配行末锚点；
+--       第一个字符是空格时，匹配前有空白/行首与后跟行中空白（行末不算，首空格不是行末锚点）；
+--     ';' 通配所有特殊非空白字符；带空格锚点时立即收尾（<CR>，cmdline 光标消失）；
+--     `; ` 只匹配行末锚点（行尾多余空白也算行末）；`;;` 匹配连续 >=2 个 DOT_CHARS 整体；
 --     恰好 2 个字符（无空格）：实时跳到最近匹配，然后自动收尾（<CR>），
 --       进入 label_stage()：页内其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字），
 --       按标签跳到对应字段，非标签字符空操作，Esc/C-c 取消；
@@ -865,6 +1073,29 @@ local function command(prompt)
     return
   end
 
+  -- ★ 第一参数为 '.'（行末）/ ','（行首）：在有非空白字符的行首/行末盖标签并跳转（标签不够时用 ';'+单标签组合）；其后追加任何参数均忽略
+  local edge = (raw:sub(1, 1) == '.') and 'end' or ((raw:sub(1, 1) == ',') and 'start' or nil)
+  if edge then
+    vim.o.hlsearch = false
+    vim.cmd('nohlsearch')
+    S = st
+    local label_result = line_stage(edge)
+    S = nil
+    vim.o.guicursor = st.old_gc
+    vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
+    vim.cmd('nohlsearch')
+    if label_result == 'cancel' then
+      vim.fn.winrestview(view)
+      finish(nil)
+      pcall(vim.cmd, 'redraw')
+      return
+    end
+    finish(vim.api.nvim_win_get_cursor(0))
+    record_jump({ vim.api.nvim_get_current_buf(), origin[1], origin[2] }, '␣跳转')
+    pcall(vim.cmd, 'redraw')
+    return
+  end
+
   local anchor = raw:find(' ') ~= nil         -- 空格 = 锚点（首字符为空格时 preview 里前后双向锚定）
   local ptext  = raw:gsub('%s', '')           -- 空白不进入 core pattern
   if ptext == '' then                                   -- 回车/只有空格但没填内容：还原
@@ -923,9 +1154,34 @@ local function command(prompt)
   pcall(vim.cmd, 'redraw')
 end
 
+-- f. / f,：不进入命令模式，直接显示行末/行首标签；之后进入“隐形匹配模式”：
+-- 所有按键由 getcharstr 在标签阶段直接吃掉，不触发 nvim 快捷键映射；
+-- 只有按下存在的标签才跳转，按错/跳转/取消后退出该模式。
+local function line_edge_jump(kind)
+  local buf    = vim.api.nvim_get_current_buf()
+  local origin = vim.api.nvim_win_get_cursor(0)
+  local old_hl = vim.o.hlsearch
+  vim.o.hlsearch = false
+  vim.cmd('nohlsearch')
+  S = { page_top = vim.fn.line('w0'), page_bot = vim.fn.line('w$') }
+  local ok, res = pcall(line_stage, kind)
+  S = nil
+  vim.o.hlsearch = old_hl
+  vim.cmd('nohlsearch')
+  pcall(vim.cmd, 'redraw')
+  if not ok then error(res) end
+  if res == 'jump' then
+    record_jump({ buf, origin[1], origin[2] }, kind == 'end' and 'f.跳转' or 'f,跳转')
+  end
+end
+
 -- 映射
+vim.keymap.set({ 'n', 'v' }, 'f.', function() line_edge_jump('end') end,
+  { desc = "行末标签跳转：直接显示行末匹配标签（不进入命令模式）；隐形匹配模式下按标签跳转，按错/跳转后退出" })
+vim.keymap.set({ 'n', 'v' }, 'f,', function() line_edge_jump('start') end,
+  { desc = "行首标签跳转：直接显示行首匹配标签（不进入命令模式）；隐形匹配模式下按标签跳转，按错/跳转后退出" })
 vim.keymap.set({ 'n', 'v' }, ' ', function() command('jump: ') end,
-  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配，'.' 通配所有特殊非空白字符；2 字符或带空格锚点自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字；相邻匹配处插入标签不覆盖），按标签跳到对应字段，非标签空操作；空格=行末/空格锚点（首字符为空格时前后双向匹配），<CR>=确认，Esc=取消" })
+  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配，';' 通配所有特殊非空白字符；2 字符或带空格锚点自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字；相邻匹配处插入标签不覆盖），按标签跳到对应字段，非标签空操作；首参数 '.'=行末跳转（每行行末盖标签，无空白字符的行不贴，去 ';' 单标签用完后用 ';'+单标签组合，忽略后续输入）；首参数 ','=行首跳转（首个非空白字符处覆盖标签，其余同行末）；空格=行末/空格锚点（首字符为空格时前后双向匹配），<CR>=确认，Esc=取消" })
 
 -- ══════════════════════════════════════════════════════════════════════
 -- 快跳：[数字]<CR>（限当前页）

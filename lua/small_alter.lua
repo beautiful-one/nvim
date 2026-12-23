@@ -9,9 +9,9 @@ vim.api.nvim_create_autocmd("TextYankPost", {
 
 
 
--- 换行禁止插入注释前缀
+-- 换行禁止插入注释前缀（所有文件类型：c/cpp/java/... 的 ftplugin 会 setlocal fo+=croql）
 vim.api.nvim_create_autocmd("FileType", {
-  pattern = { "c", "cpp" },
+  pattern = "*",
   desc = "换行 / o / O 时不自动续注释符",
   callback = function()
     -- 必须用 opt_local，vim.opt 是全局的

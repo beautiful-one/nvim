@@ -281,12 +281,17 @@ keymap.set("i", "L", "<C-o>a", { noremap = true, silent = true })
 
 keymap.set("n", "o", "o<ESC>", { noremap = true, silent = true })
 keymap.set("n", "O", "O<ESC>", { noremap = true, silent = true })
-keymap.set("i", "O", "<C-o>o<ESC>ddki<C-o>$<CR>", { noremap = true, silent = true })
+keymap.set("i", "O", "<C-o>O<ESC>ddki<C-o>$<CR>", { noremap = true, silent = true })
 
 
--- 翻16行：视图与光标同步滚动 → 光标屏幕位置不变；底部不显示不存在的空行
+-- 翻16行；底部不显示不存在的空行
 do
   local STEP = 16
+
+  -- true  → 滚动视图，光标保持原行号/列号不动（被滚出可视区时贴着屏幕边缘走，列不变）
+  -- false → 视图滚多少行，光标同步走多少行（光标屏幕位置不变，原行为）
+  local KEEP_CURSOR_ABS = true
+
   local function scroll_by(sign)
     return function()
       local win  = vim.api.nvim_get_current_win()
@@ -300,14 +305,25 @@ do
       -- topline 夹在 [1, last-h+1]：最后一行贴底，下方不留不存在的空行
       local top = math.max(1, math.min(view.topline + n, math.max(last - h + 1, 1)))
 
-      -- ★ 视图实际滚了多少行，光标就跟着走多少行 → 光标屏幕行/列不变
-      local d   = top - view.topline
-      local row = cur[1] + d
+      if KEEP_CURSOR_ABS then
+        -- 光标行/列保持原值；仅当它将被滚出可视区时，让它贴到边界行（否则 Neovim 会把视图弹回光标处）
+        local row = math.max(top, math.min(cur[1], top + h - 1))
+        if row ~= cur[1] then
+          vim.api.nvim_win_set_cursor(win, { row, cur[2] })
+        end
+        view.topline = top
+        view.lnum    = row
+        vim.fn.winrestview(view)
+      else
+        -- ★ 视图实际滚了多少行，光标就跟着走多少行 → 光标屏幕行/列不变
+        local d   = top - view.topline
+        local row = cur[1] + d
 
-      vim.api.nvim_win_set_cursor(win, { row, cur[2] })       -- 光标列不变
-      view.topline = top
-      view.lnum    = row
-      vim.fn.winrestview(view)
+        vim.api.nvim_win_set_cursor(win, { row, cur[2] })       -- 光标列不变
+        view.topline = top
+        view.lnum    = row
+        vim.fn.winrestview(view)
+      end
     end
   end
 
@@ -366,10 +382,12 @@ keymap.set("i", "U", "<C-o>u") -- 撤销
 
 -- rr 系列：删除一律走黑洞寄存器 "_，粘贴只读寄存器 → 不污染无名寄存器 / 系统剪贴板
 do
-  -- 选中目标后覆盖粘贴：选区丢黑洞，P 不写任何寄存器；结束后光标回到原位置
+  -- 选中目标后覆盖粘贴：直接用缓冲区 API 替换选区（不经过寄存器，一个都不动）；结束后光标回到原位置
+  -- 不用 "_dP：删到行尾时光标会退到前一个字符，P 插在它前面，会吞掉前面的缩进空格
   local function overwrite(sel)
     if not vim.bo.modifiable then return end
-    if vim.fn.getreg('"') == '' then return end
+    local reg = vim.fn.getreg('"')
+    if reg == '' then return end
 
     local pos = vim.api.nvim_win_get_cursor(0)   -- 记录原位置（{行, 0 基列}）
 
@@ -383,9 +401,33 @@ do
 
     vim.cmd('normal! ' .. sel)                  -- 进入可视模式并选中目标
     local m = vim.api.nvim_get_mode().mode
-    if m ~= 'v' and m ~= 'V' and m:sub(1, 1) ~= '\22' then return end   -- 没选上就放弃
+    if m ~= 'v' and m ~= 'V' then
+      if m:sub(1, 1) == '\22' then vim.cmd('normal! \27') end   -- 块选不支持，退出可视
+      return
+    end
 
-    vim.cmd('normal! \"_dP')                     -- "_d 丢黑洞 + P：寄存器一个都不动
+    -- 可视模式下标的位置：getpos 返回 {1, 行, 1 基字节列}
+    local a = vim.fn.getpos('v')
+    local b = vim.fn.getpos('.')
+    vim.cmd('normal! \27')                      -- 退出可视模式
+
+    -- 归一化成 [行, 列) 半开区间（0 基列）
+    local sr, sc = a[2] - 1, a[3] - 1
+    local er, ec = b[2] - 1, b[3] - 1
+    if sr > er or (sr == er and sc > ec) then
+      sr, er = er, sr
+      sc, ec = ec, sc
+    end
+    if m == 'V' then                             -- 行选：整行替换
+      local eline = vim.api.nvim_buf_get_lines(0, er, er + 1, false)[1] or ''
+      sc, ec = 0, #eline
+    else
+      ec = ec + 1                                -- 字符选区含末字符
+    end
+
+    local lines = vim.split(reg, '\n', { plain = true })
+    if #lines > 1 and lines[#lines] == '' then table.remove(lines) end
+    vim.api.nvim_buf_set_text(0, sr, sc, er, ec, lines)
 
     -- 恢复原光标位置；新行更短时把列夹到行尾
     local line = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
@@ -678,12 +720,14 @@ end)
 keymap.set("v", "<C-d>", ":m '>+1<CR>gv=gv")
 keymap.set("v", "<C-u>", ":m '<-2<CR>gv=gv")
 keymap.set("v", "v", "V")
-keymap.set("n", "b", function()
+keymap.set("n", "B", function()
   -- 进入纯 visual-line 模式，并把起点压入 space_jump 的 N/n 跳转栈
   local ok, sj = pcall(require, "space_jump")
   if ok and sj.record_visual_entry then sj.record_visual_entry("visual") end
   vim.cmd("normal! V")
 end)
+vim.keymap.set('n', 'b', 'Bf,', { remap = true, desc = 'V 进入 visual-line 并执行 f,（行首跳转标签）' })
+
 
 vim.keymap.set("v", "c", function() -- 复制选中内容
   local save_cursor = vim.api.nvim_win_get_cursor(0)
@@ -757,7 +801,8 @@ keymap.set("v", "s", "<Nop>")
 keymap.set("n", "dd", "<Nop>")
 keymap.set("n", "x", "<Nop>")
 keymap.set("n", "u", "<Nop>")
-
+keymap.set("n", "<CR>", "<Nop>")
+keymap.set("n", "<S-CR>", "<Nop>")
 keymap.set("n", "cc", "<Nop>")
 
 

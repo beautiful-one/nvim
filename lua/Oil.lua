@@ -19,6 +19,12 @@ local function hmove(delta)
   vim.fn.setpos('.', { p[1], p[2], col, p[4], 0 })
 end
 
+-- 标签页同区域内移动（与 term_maps 中的 <C-h>/<C-l> 共用同一套逻辑）
+local function tab_move(dir)
+  local ok, tm = pcall(require, 'term_maps')
+  if ok and tm.tab_move then tm.tab_move(dir) end
+end
+
 -- ──────────────────────────────────────────────────────────────────────
 -- 目录导航历史：{ 上一个目录 / [ 下一个目录（类似 <C-o> / <C-i>）
 -- ──────────────────────────────────────────────────────────────────────
@@ -89,6 +95,9 @@ M.setup = function()
       -- ["L"]     = function() hmove( 4)  end,   -- 右移 4
       -- ["J"]     = function() vmove( 4)  end,   -- 下移 4（不出页）
       -- ["K"]     = function() vmove(-4)  end,   -- 上移 4（不出页）
+      -- 标签页同区域内移动（覆盖 Oil 默认的 <C-h>/<C-l>）
+      ["<C-h>"] = function() tab_move(-1) end,
+      ["<C-l>"] = function() tab_move(1) end,
           -- 目录导航历史（类似 <C-o> / <C-i>）
           ["{"] = function() goto_dir(dir_hist.idx - 1) end,   -- 上一个目录
           ["["] = function() goto_dir(dir_hist.idx + 1) end,   -- 下一个目录

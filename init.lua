@@ -72,9 +72,6 @@ vim.pack.add {
         'https://github.com/lukas-reineke/indent-blankline.nvim',
         -- undotree
         'https://github.com/mbbill/undotree',
-        -- 包围
-        -- 'https://github.com/kylechui/nvim-surround',
-
         --telescope依赖项
         -- 辅助插件
         'https://github.com/nvim-lua/plenary.nvim',
@@ -88,13 +85,8 @@ vim.pack.add {
         -- treesitter 文本对象
         { src = 'https://github.com/nvim-treesitter/nvim-treesitter-textobjects', version = 'main' },
 
-
         -- nvim-spectre
         'https://github.com/nvim-pack/nvim-spectre',
-
-        -- trouble
-        'https://github.com/folke/trouble.nvim',
-
 
         -- avante.nvim AI 编程助手
         {
@@ -115,8 +107,6 @@ vim.pack.add {
 
 
 
--- trouble
-require("trouble").setup()
 
 -- nvim-spectre
 require('spectre').setup()
@@ -303,20 +293,6 @@ vim.api.nvim_create_autocmd('FileType', {
 })
 
 
-
--- nvim-surround
--- require('nvim-surround').setup({
---         surrounds = {
---                 ["("] = { add = { "(", ")" }, delete = "^(.)().-(.)()$" },
---                 [")"] = { add = { "( ", " )" }, delete = "^(. ?)().-( ?.)()$" },
---                 ["["] = { add = { "[", "]" }, delete = "^(.)().-(.)()$" },
---                 ["]"] = { add = { "[ ", " ]" }, delete = "^(. ?)().-( ?.)()$" },
---                 ["{"] = { add = { "{", "}" }, delete = "^(.)().-(.)()$" },
---                 ["}"] = { add = { "{ ", " }" }, delete = "^(. ?)().-( ?.)()$" },
---                 ["<"] = { add = { "<", ">" }, delete = "^(.)().-(.)()$" },
---                 [">"] = { add = { "< ", " >" }, delete = "^(. ?)().-( ?.)()$" },
---         },
--- })
 
 
 
