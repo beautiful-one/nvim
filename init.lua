@@ -373,14 +373,43 @@ end
 local function tab_number()
         return string.format('%d/%d', vim.fn.tabpagenr(), vim.fn.tabpagenr('$'))
 end
+
+-- 高亮开启时显示当前页/当前文件的匹配字段数，以及高亮字段：field:[字段] page:[N] file:[N]
+vim.api.nvim_set_hl(0, 'SpaceJumpFieldHl', { fg = '#1abc9c' })
+local function highlight_counts()
+        local ok, sj = pcall(require, 'space_jump')
+        if not ok or type(sj.highlight_counts) ~= 'function' then return '' end
+        local page, file, field = sj.highlight_counts()
+        if not page then return '' end
+        local body = string.format('page:[%d] file:[%d]', page, file)
+        if not field or field == '' then return body end
+        local field_str = field:gsub('%%', function() return '%%' end)  -- 转义 statusline 的 %
+        local ok_hl, hl = pcall(require, 'lualine.highlight')
+        local norm = ok_hl and hl.format_highlight('x') or ''
+        return norm .. '%#SpaceJumpFieldHl#field:' .. field_str .. norm .. ' ' .. body
+end
+
 vim.api.nvim_create_autocmd(
-        { 'RecordingEnter', 'RecordingLeave', 'TabEnter', 'TabNew', 'TabClosed' },
+        { 'RecordingEnter', 'RecordingLeave', 'TabEnter', 'TabNew', 'TabClosed',
+          'WinScrolled', 'BufEnter', 'TextChanged' },
         {
                 callback = function()
                         require('lualine').refresh({ place = { 'statusline' } })
                 end,
         }
 )
+vim.api.nvim_create_autocmd('User', {
+        pattern = 'SpaceJumpHlChange',
+        callback = function()
+                require('lualine').refresh({ place = { 'statusline' } })
+        end,
+})
+vim.api.nvim_create_autocmd('OptionSet', {
+        pattern = 'hlsearch',
+        callback = function()
+                require('lualine').refresh({ place = { 'statusline' } })
+        end,
+})
 
 
 require('lualine').setup({
@@ -407,6 +436,7 @@ require('lualine').setup({
                 -- 注意：覆盖 x 段等于整段替换默认值，encoding/fileformat/filetype 必须补回来
                 lualine_x = {
                         recording_macro, -- 录制中才出现
+                        highlight_counts, -- 高亮开启时：page:[N] file:[N]
                         {
                                 'diagnostics',
                                 sources = { 'nvim_diagnostic' }, -- 只用内置 LSP，去掉默认的 coc
@@ -644,6 +674,7 @@ require('jumplist').setup({
 
 require('paste')   -- 粘贴（n/i/x 模式 V + 覆盖粘贴），需先于 keymaps（其 rrl / vim.paste 钩子会用到）
 require('keymaps')
+require('big_alter')  -- 删除/替换/剪切/复制/覆盖/包围/包裹搜索等快捷键
 require('fileds_replace')
 -- require('smart_del').setup() -- 智能删除包裹字符 -- 必须晚于 keymaps，否则 w 会被 keymaps.lua:15 覆盖
 -- require('center_jump').setup()

@@ -35,7 +35,7 @@ opt.completeopt = "menu,menuone,noselect"
 opt.updatetime = 200
 
 -- 组合键等待时间 (如 <leader>sw)
-vim.opt.timeoutlen = 500
+vim.opt.timeoutlen = 600
 
 vim.opt.inccommand = "split" -- 增量命令预览
 
@@ -50,3 +50,18 @@ vim.fn.mkdir(undodir, "p")   -- "p" = 缺失的父目录一并创建
 --第一组是“界面稳定性 + 空白可视
 -- vim.opt.jumpoptions = "view"         -- 跳转时连视口一起恢复
 vim.opt.splitkeep = "screen"         -- 分屏/弹窗时正文不抖动
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- 约定 记包裹字符{" ' [ ( < { }集合为{sr}, 记[a b]表示a或b,记[a null]表示该字符为a或无
+-- --例如: [c d r x t f][o null]{sr}

@@ -24,7 +24,7 @@ vim.g.fields_replace_old_fg = vim.g.fields_replace_old_fg or '#000000'
 vim.g.fields_replace_preview_fg = vim.g.fields_replace_preview_fg or '#000000'
 
 local SEARCH_BG  = '#d62828'   -- 原始文本匹配高亮底色（匹配字段）
-local PREVIEW_BG = '#2a9d8f'   -- 替换文   本预览高亮底色（inline 虚拟文本）
+local PREVIEW_BG = '#38b000'   -- 替换文   本预览高亮底色（inline 虚拟文本）
 -- 方案 1（柔和护眼，适合编辑器）
 -- 原始（删除）：#d62828 rgb(214, 40, 40)
 -- 更新（新增）：#2a9d8f rgb(42, 157, 143)
