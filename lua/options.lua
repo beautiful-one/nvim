@@ -29,6 +29,75 @@ opt.mouse:append("a")
 
 opt.clipboard:append("unnamedplus")
 
+-- WSL：win32yank 剪贴板 + 缓存，避免每次读 + 都启动 win32yank.exe。
+-- Windows 剪贴板文本是 CRLF；win32yank 粘贴命令带 --lf（CRLF → LF），
+-- 复制时 --crlf 也便于 Windows 程序粘贴。
+-- 外部（Windows）复制后切回终端时，FocusGained 会异步刷新缓存；
+-- 也可以 :ClipboardRefresh 手动刷新。
+if vim.fn.has('wsl') == 1 and vim.fn.executable('win32yank.exe') == 1 then
+  local cache = nil          -- { lines = {...}, regtype = ... }
+  local refresh_job = 0
+  -- 用 sh 包一层：jobstart 底层 uv_spawn 会等直接子进程 exec 完成，WSL 直接 exec
+  -- win32yank.exe（Windows 互操作）会同步阻塞 ~60-90ms；这会让 yank 后的
+  -- TextYankPost 高亮（100ms 定时器）被吃掉大半且时长不稳定。sh 是本地 ELF，exec 很快。
+  local cmd_copy = { 'sh', '-c', 'win32yank.exe -i --crlf' }
+  local cmd_paste = { 'sh', '-c', 'win32yank.exe -o --lf' }
+
+  local function copy(lines, regtype)
+    cache = { lines = vim.deepcopy(lines), regtype = regtype }
+    local job = vim.fn.jobstart(cmd_copy, { detach = true })
+    if job > 0 then
+      vim.fn.jobsend(job, lines)
+      vim.fn.jobclose(job, 'stdin')
+    end
+  end
+
+  local function refresh_async()
+    if refresh_job > 0 then return end
+    local out = nil
+    refresh_job = vim.fn.jobstart(cmd_paste, {
+      stdout_buffered = true,
+      on_stdout = function(_, data) out = data end,
+      on_exit = function(_, code)
+        refresh_job = 0
+        if code == 0 then
+          cache = { lines = out or {}, regtype = 'v' }
+        end
+      end,
+    })
+    if refresh_job <= 0 then refresh_job = 0 end
+  end
+
+  local function paste()
+    if cache then return cache.lines end
+    if refresh_job > 0 then
+      vim.fn.jobwait({ refresh_job }, 1000)
+      if cache then return cache.lines end
+    end
+    local out = vim.fn.systemlist(cmd_paste, { '' }, 1)
+    if vim.v.shell_error ~= 0 then return { '' } end
+    cache = { lines = out, regtype = 'v' }
+    return out
+  end
+
+  vim.g.clipboard = {
+    name = 'win32yank-cached',
+    copy = { ['+'] = copy, ['*'] = copy },
+    paste = { ['+'] = paste, ['*'] = paste },
+  }
+
+  local function invalidate()
+    cache = nil
+    refresh_async()
+  end
+
+  vim.api.nvim_create_autocmd({ 'FocusGained', 'VimEnter' }, {
+    callback = invalidate,
+  })
+  vim.api.nvim_create_user_command('ClipboardRefresh', invalidate,
+    { desc = '刷新系统剪贴板缓存' })
+end
+
 opt.guicursor = "a:block"
 
 opt.completeopt = "menu,menuone,noselect"

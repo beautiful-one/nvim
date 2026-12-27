@@ -670,9 +670,11 @@ require('jumplist').setup({
 
 
 
+-- keymap.set("v", "T", "P")
+-- keymap.set("n", "T", "p")
+-- keymap.set("i", "T", "P")
 
-
-require('paste')   -- 粘贴（n/i/x 模式 V + 覆盖粘贴），需先于 keymaps（其 rrl / vim.paste 钩子会用到）
+require('paste')   -- 粘贴（n/i/v 模式 T：后/前/覆盖粘贴，不污染寄存器），需先于 keymaps（其 rrl / vim.paste 钩子会用到）
 require('keymaps')
 require('big_alter')  -- 删除/替换/剪切/复制/覆盖/包围/包裹搜索等快捷键
 require('fileds_replace')

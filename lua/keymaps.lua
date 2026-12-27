@@ -12,7 +12,7 @@ local M = {}
 
 
 -- normal 模式按 <Esc> 清掉搜索高亮（:nohl）
-keymap.set("n", "<Esc>", "<Esc><cmd>nohlsearch<CR><cmd>lua vim.api.nvim_exec_autocmds('User',{pattern='SpaceJumpHlChange'})<CR>", { silent = true,
+keymap.set("n", "<Esc>", "<Esc><cmd>nohlsearch<CR><cmd>lua if _G.search_hl_clear then _G.search_hl_clear() end; vim.api.nvim_exec_autocmds('User',{pattern='SpaceJumpHlChange'})<CR>", { silent = true,
   desc = "clear search highlight" })
 
 
@@ -239,7 +239,7 @@ keymap.set("n", "U", "u") -- 撤销
 keymap.set("i", "Y", "<C-o><C-r>") -- 重做
 keymap.set("i", "U", "<C-o>u") -- 撤销
 
--- 粘贴/覆盖粘贴（n V / i V / x V）已抽到 lua/paste.lua，由 init.lua require('paste') 加载
+-- 粘贴/覆盖粘贴（n T / i T / v T）已抽到 lua/paste.lua，由 init.lua require('paste') 加载
 
 
 
@@ -335,13 +335,7 @@ end)
 keymap.set("v", "<C-d>", ":m '>+1<CR>gv=gv")
 keymap.set("v", "<C-u>", ":m '<-2<CR>gv=gv")
 keymap.set("v", "v", "V")
-keymap.set("n", "B", function()
-  -- 进入纯 visual-line 模式，并把起点压入 space_jump 的 N/n 跳转栈
-  local ok, sj = pcall(require, "space_jump")
-  if ok and sj.record_visual_entry then sj.record_visual_entry("visual") end
-  vim.cmd("normal! V")
-end)
-vim.keymap.set('n', 'b', 'Bf,', { remap = true, desc = 'V 进入 visual-line 并执行 f,（行首跳转标签）' })
+
 
 
 
@@ -724,7 +718,7 @@ keymap.set('n', 'fg', builtin.git_files, {})  -- 查找 git 仓库中的文件
 keymap.set('n', '<C-f>', builtin.live_grep, {})  -- 在当前文件所在的 Git 仓库根目录(不是 Git 仓库，那就是 当前工作目录) 所有文中实时搜索字段
 keymap.set('n', 'fb', builtin.buffers, {})  -- 查找已打开的缓冲区(已打开的目录)
 keymap.set('n', 'F', builtin.oldfiles, {})  -- 查找最近打开的文件
-keymap.set('n', "?", builtin.current_buffer_fuzzy_find, {})  -- 当前文件中查找字段
+keymap.set('n', "ff", builtin.current_buffer_fuzzy_find, {})  -- 当前文件中查找字段
 keymap.set('n', 'fs', builtin.lsp_document_symbols, { desc = '搜索当前文件符号' })  -- 文件符号: 函数 结构体 枚举 联合体 类 宏定义 类型定义 全局变量 命名空间
 
 keymap.set("n", "<leader>fj", function()
@@ -924,6 +918,10 @@ do
     end
 
     vim.paste = function(lines, phase)
+      -- 终端粘贴（Windows 剪贴板的 CRLF）可能带 \r，统一去掉，避免缓冲区出现 ^M
+      for i, l in ipairs(lines) do
+        if l:find('\r', 1, true) then lines[i] = l:gsub('\r', '') end
+      end
       -- ① 可视模式：自己覆盖选区，全程不碰寄存器
       if is_visual(vim.api.nvim_get_mode().mode) then
         local text
@@ -968,9 +966,8 @@ end
 
 --注释
 -- map('n', '<leader>v', 'V')
--- 视觉模式：切换行注释 //（混合 → 全部注释；全注释 → 全部取消）
-vim.keymap.set('v', "/", function()
-  local s, e = vim.fn.line('v'), vim.fn.line('.')
+-- 切换行注释 //（s..e 为 1 基闭区间行号；混合 → 全部注释；全注释 → 全部取消）
+local function toggle_line_comment(s, e)
   if s > e then s, e = e, s end
 
   local lines = vim.api.nvim_buf_get_lines(0, s - 1, e, false)
@@ -993,7 +990,17 @@ vim.keymap.set('v', "/", function()
     end
   end
   vim.api.nvim_buf_set_lines(0, s - 1, e, false, lines)
+end
 
+-- 视觉模式：切换行注释 //（混合 → 全部注释；全注释 → 全部取消）
+vim.keymap.set('v', "/", function()
+  toggle_line_comment(vim.fn.line('v'), vim.fn.line('.'))
   vim.api.nvim_feedkeys(
     vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'n', false)
 end, { desc = '切换行注释 //' })
+
+-- 普通模式：切换当前行注释 //
+vim.keymap.set('n', "?", function()
+  local row = vim.fn.line('.')
+  toggle_line_comment(row, row)
+end, { desc = '切换当前行注释 //' })

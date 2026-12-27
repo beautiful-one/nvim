@@ -149,6 +149,20 @@ end
     return { pn = cwd, p = vim.fn.fnamemodify(cwd, ':h') }
   end
 
+  -- 在底行显示一条消息并强制刷新。
+  -- 从命令行 <CR> 的 scheduled 回调里调用时，若此刻命令行还没关掉，
+  -- 先等它关闭再 echo（否则消息会被命令行收尾时的重绘冲掉）；
+  -- echo 后显式 redraw，并把光标还回窗口（避免停在消息行）。
+  local function echo_bottom(msg)
+    if vim.fn.getcmdtype() ~= '' then
+      vim.schedule(function() echo_bottom(msg) end)
+      return
+    end
+    vim.api.nvim_echo({ { msg } }, true, {})
+    pcall(vim.cmd, 'redraw')
+    pcall(vim.api.nvim__redraw, { cursor = true, flush = true })
+  end
+
   local function copy_path(kind)
     local path = path_ctx()[kind]
     if not path or path == '' then
@@ -157,7 +171,7 @@ end
     end
     vim.fn.setreg('+', path) -- 系统剪贴板
     vim.fn.setreg('"', path) -- 默认寄存器
-    print(path)            -- 底行回显路径
+    echo_bottom(path)        -- 底行刷新出复制的路径
   end
 
 

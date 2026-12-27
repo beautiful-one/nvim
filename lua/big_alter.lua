@@ -1,15 +1,23 @@
--- ~/.config/nvim/lua/big_alter.lua
--- 由 keymaps.lua 迁出的包裹/范围类快捷键配置：
---   删除 / 替换 / 剪切 / 复制 / 剪贴板覆盖(t) / 包围(s, z, so) /
---   通配符 ';' 包裹动作 / 包裹内容搜索(f, fo) / ds 智能删除包裹 / 插入自动配对
 
+-- 约定:  (expr) 这样的带有包裹字符的文本中, in指的范围是expr, out指的范围是包裹字符+in, expr包裹范围指的是out范围
+--
+--
+--
+--
+--
+--
+--
+--
+--
 local keymap = vim.keymap
 local map = vim.keymap.set
 
 local pair_range
 local innermost_wrapper_char
 
-local WRAP_CHARS = { '"', "'", '[', '{', '(', '<' }
+local WRAP_CHARS = { '"', "'", '[', '{', '(', '<', '`' }
+-- 约定：WRAP_CHARS 即全部左侧包裹字符；其他模块（如 / 搜索高亮）可复用
+_G.WRAP_CHARS = WRAP_CHARS
 local WRAPPER_WARN = 'No enclosing wrapper'
 
 local function warn_outside_wrapper()
@@ -39,6 +47,32 @@ local function guarded_wrapper(ch, fn)
   end
 end
 
+-- ===== 函数 / 类（treesitter textobjects）通用选择 =====
+-- m = 函数，c = 类（与 ts_textobjects.lua 的 m/om、c/oc 一致）
+local TS_QUERIES = {
+  m = { label = 'function', inner = '@function.inner', outer = '@function.outer' },
+  c = { label = 'class',    inner = '@class.inner',    outer = '@class.outer' },
+}
+local TS_KEYS = { 'm', 'c' }
+
+-- 从 normal 模式进入 visual 并选中当前函数/类范围；无范围则报警并返回 false
+local function ts_select(key, outer)
+  local info = TS_QUERIES[key]
+  if not info then return false end
+  local ok, sel = pcall(require, 'nvim-treesitter-textobjects.select')
+  if not ok then return false end
+  local query = outer and info.outer or info.inner
+  local ok2 = pcall(sel.select_textobject, query, 'textobjects')
+  if ok2 then
+    local mode = vim.api.nvim_get_mode().mode
+    if mode == 'v' or mode == 'V' or mode:sub(1, 1) == '\22' then
+      return true
+    end
+  end
+  vim.notify('No enclosing ' .. info.label, vim.log.levels.WARN)
+  return false
+end
+
 -- ===== d：删除（n 模式，黑洞寄存器）=====
 -- 复制/删除
 -- 删除
@@ -48,6 +82,7 @@ keymap.set("n", "D", "\"_dd") -- 删除行
 keymap.set("n", "dl", "^\"_d$a <ESC>") -- 删除该行全部字符
 keymap.set("n", "dj", "\"_diw") -- 删除单词
 keymap.set("n", "w", "\"_x") -- 删除字母
+keymap.set("n", "dA", "ggVG\"_d") -- 删除当前文件全部内容（黑洞寄存器）
 
 --" ' [ { ( <
 for _, c in ipairs(WRAP_CHARS) do
@@ -58,6 +93,21 @@ for _, c in ipairs(WRAP_CHARS) do
   keymap.set("n", "do" .. w, guarded_wrapper(w, function()
     vim.cmd('normal! "_da' .. w)
   end))
+end
+
+-- 函数 / 类：dm/dom（函数内/整个函数）、dc/doc（类内/整个类），黑洞寄存器
+for _, key in ipairs(TS_KEYS) do
+  local k = key
+  keymap.set("n", "d" .. k, function()
+    if not vim.bo.modifiable then return end
+    if not ts_select(k, false) then return end
+    vim.cmd('normal! "_d')
+  end, { desc = "删除" .. TS_QUERIES[k].label .. "内部（黑洞寄存器）" })
+  keymap.set("n", "do" .. k, function()
+    if not vim.bo.modifiable then return end
+    if not ts_select(k, true) then return end
+    vim.cmd('normal! "_d')
+  end, { desc = "删除整个" .. TS_QUERIES[k].label .. "（黑洞寄存器）" })
 end
 
 -- ===== r：删除并进入插入（替换）=====
@@ -139,6 +189,21 @@ for _, c in ipairs(WRAP_CHARS) do
   end))
 end
 
+-- 函数 / 类：rm/rom（函数内/整个函数）、rc/roc（类内/整个类），删除后进入插入模式
+for _, key in ipairs(TS_KEYS) do
+  local k = key
+  local function replace_ts(outer)
+    if not vim.bo.modifiable then return end
+    if not ts_select(k, outer) then return end
+    vim.cmd('normal! "_d')
+    vim.cmd('startinsert')
+  end
+  keymap.set("n", "r" .. k, function() replace_ts(false) end,
+    { desc = "删除" .. TS_QUERIES[k].label .. "内部并进入插入模式" })
+  keymap.set("n", "ro" .. k, function() replace_ts(true) end,
+    { desc = "删除整个" .. TS_QUERIES[k].label .. "并进入插入模式" })
+end
+
 -- ===== x：剪切/删除（n 模式）=====
 --剪切
 keymap.set("n", "x,", "d^\"_x") -- 到行首
@@ -146,6 +211,7 @@ keymap.set("n", "x.", "d$") -- 到行尾
 keymap.set("n", "xl", "^vg_y\"_dd") -- 剪切该行并删除行
 keymap.set("n", "X", "dd") -- 剪切该行并删除行
 keymap.set("n", "xj", "diw") -- 单词
+keymap.set("n", "xA", "ggVGd") -- 剪切当前文件全部内容
 
 for _, c in ipairs(WRAP_CHARS) do
   local w = c
@@ -155,6 +221,21 @@ for _, c in ipairs(WRAP_CHARS) do
   keymap.set("n", "xo" .. w, guarded_wrapper(w, function()
     vim.cmd('normal! da' .. w)
   end))
+end
+
+-- 函数 / 类：xm/xom（函数内/整个函数）、xc/xoc（类内/整个类），剪切到寄存器
+for _, key in ipairs(TS_KEYS) do
+  local k = key
+  keymap.set("n", "x" .. k, function()
+    if not vim.bo.modifiable then return end
+    if not ts_select(k, false) then return end
+    vim.cmd('normal! d')
+  end, { desc = "剪切" .. TS_QUERIES[k].label .. "内部" })
+  keymap.set("n", "xo" .. k, function()
+    if not vim.bo.modifiable then return end
+    if not ts_select(k, true) then return end
+    vim.cmd('normal! d')
+  end, { desc = "剪切整个" .. TS_QUERIES[k].label })
 end
 
 -- ===== 插入模式自动配对包裹字符 =====
@@ -185,29 +266,16 @@ vim.keymap.set('i', '\'', pair("'", "'"), { expr = true, replace_keycodes = true
 -- ===== t：用剪贴板覆盖（n 模式，光标不动；含 tX/toX/t;/to;）=====
 -- t 系列：删除一律走黑洞寄存器 "_，粘贴只读寄存器 → 不污染无名寄存器 / 系统剪贴板
 do
-  -- 选中目标后覆盖粘贴：直接用缓冲区 API 替换选区（不经过寄存器，一个都不动）；结束后光标回到原位置
-  -- 不用 "_dP：删到行尾时光标会退到前一个字符，P 插在它前面，会吞掉前面的缩进空格
-  local function overwrite(sel)
-    if not vim.bo.modifiable then return end
-    local reg = vim.fn.getreg('"')
-    if reg == '' then return end
-
-    local pos = vim.api.nvim_win_get_cursor(0)   -- 记录原位置（{行, 0 基列}）
-
-    -- 空行：可视选区会包含换行符，"_d 会把下一行并上来；直接粘贴即可
-    if vim.api.nvim_get_current_line() == '' then
-      vim.cmd('normal! P')
-      local l = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
-      vim.api.nvim_win_set_cursor(0, { pos[1], math.min(pos[2], math.max(#l - 1, 0)) })
-      return
-    end
-
-    vim.cmd('normal! ' .. sel)                  -- 进入可视模式并选中目标
+  -- 对当前可视选区执行覆盖粘贴（不经过寄存器，一个都不动）；结束后光标回到原位置
+  local function overwrite_visual(pos)
     local m = vim.api.nvim_get_mode().mode
     if m ~= 'v' and m ~= 'V' then
       if m:sub(1, 1) == '\22' then vim.cmd('normal! \27') end   -- 块选不支持，退出可视
       return
     end
+
+    local reg = vim.fn.getreg('"')
+    if reg == '' then return end
 
     -- 可视模式下标的位置：getpos 返回 {1, 行, 1 基字节列}
     local a = vim.fn.getpos('v')
@@ -232,9 +300,41 @@ do
     if #lines > 1 and lines[#lines] == '' then table.remove(lines) end
     vim.api.nvim_buf_set_text(0, sr, sc, er, ec, lines)
 
-    -- 恢复原光标位置；新行更短时把列夹到行尾
-    local line = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
-    vim.api.nvim_win_set_cursor(0, { pos[1], math.min(pos[2], math.max(#line - 1, 0)) })
+    -- 恢复原光标位置；行数减少时先夹行号，新行更短时把列夹到行尾
+    local maxrow = vim.api.nvim_buf_line_count(0)
+    local pr = math.min(pos[1], maxrow)
+    local line = vim.api.nvim_buf_get_lines(0, pr - 1, pr, false)[1] or ''
+    vim.api.nvim_win_set_cursor(0, { pr, math.min(pos[2], math.max(#line - 1, 0)) })
+  end
+
+  -- 选中目标后覆盖粘贴：直接用缓冲区 API 替换选区（不经过寄存器，一个都不动）；结束后光标回到原位置
+  -- 不用 "_dP：删到行尾时光标会退到前一个字符，P 插在它前面，会吞掉前面的缩进空格
+  local function overwrite(sel)
+    if not vim.bo.modifiable then return end
+    local reg = vim.fn.getreg('"')
+    if reg == '' then return end
+
+    local pos = vim.api.nvim_win_get_cursor(0)   -- 记录原位置（{行, 0 基列}）
+
+    -- 空行：可视选区会包含换行符，"_d 会把下一行并上来；直接粘贴即可
+    if vim.api.nvim_get_current_line() == '' then
+      vim.cmd('normal! P')
+      local l = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
+      vim.api.nvim_win_set_cursor(0, { pos[1], math.min(pos[2], math.max(#l - 1, 0)) })
+      return
+    end
+
+    vim.cmd('normal! ' .. sel)                  -- 进入可视模式并选中目标
+    overwrite_visual(pos)
+  end
+
+  -- 函数/类：用 treesitter 选中范围后覆盖粘贴（与 tX/toX 同一套 overwrite）
+  local function overwrite_ts(key, outer)
+    if not vim.bo.modifiable then return end
+    if vim.fn.getreg('"') == '' then return end
+    local pos = vim.api.nvim_win_get_cursor(0)
+    if not ts_select(key, outer) then return end
+    overwrite_visual(pos)
   end
 
   keymap.set("n", "tj", function() overwrite("viw") end, { desc = "用剪贴板覆盖当前单词（光标不动）" })
@@ -258,31 +358,40 @@ do
     local line = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
     vim.api.nvim_win_set_cursor(0, { pos[1], math.min(pos[2], math.max(#line - 1, 0)) })
   end, { desc = "用剪贴板覆盖光标到行尾（光标不动，不含换行符）" })
-  -- 先按 dl 的方式清空当前行，再按 V 的方式粘贴（p 语义 + 格式化粘贴块）；结束后光标回到原位置
+  -- 先按 dl 的方式清空当前行，再把 + 寄存器粘贴回来并格式化；结束后光标回到原位置
   keymap.set("n", "tl", function()
     if not vim.bo.modifiable then return end
-    if vim.fn.getreg('"') == '' then return end
+    local src = vim.fn.getreg('+')
+    if src == '' then return end
+    local linewise = (vim.fn.getregtype('+') == 'V')
 
     local pos  = vim.api.nvim_win_get_cursor(0)   -- 记录原位置（{行, 0 基列}）
     local view = vim.fn.winsaveview()             -- 记录窗口滚动位置，粘贴后还原（避免大段文本自动翻页）
     local row  = pos[1]
 
-    -- 等价于 "^\"_d$a<ESC>"：保留行首缩进，末尾留一个空格，光标停在那个空格上
-    local line   = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
-    local indent = line:match('^%s*')
-    local keep   = (line:sub(#indent + 1) == '') and indent or (indent .. ' ')
-    if keep == '' then keep = ' ' end           -- 空行：dl 会留一个空格
-    vim.api.nvim_buf_set_lines(0, row - 1, row, false, { keep })
-    vim.api.nvim_win_set_cursor(0, { row, #keep - 1 })
-
-    vim.api.nvim_feedkeys('V', 'mx', false)     -- 'm' 允许映射，'x' 立即执行（同步触发 overwrite_paste）
-
-    -- 对粘贴进来的块做一次 fm 式重排（整块移位→=→移回→=），让缩进与上下文对齐；
-    -- 块范围按寄存器行数算（与 paste.lua 的 V 行粘贴同一套拆分）
-    local src    = vim.fn.getreg('"')
     local plines = vim.split(src, '\n', { plain = true })
     if #plines > 1 and plines[#plines] == '' then table.remove(plines) end
-    _G.reflow_range(row, row + math.max(#plines, 1) - 1)
+    if #plines == 0 then plines = { '' } end
+
+    if linewise then
+      -- 行型寄存器（如 yy / C）：直接整行替换当前行，避免 p 在下面插行、上面留下空缩进行
+      vim.api.nvim_buf_set_lines(0, row - 1, row, false, plines)
+    else
+      -- 等价于 "^\"_d$a<ESC>"：保留行首缩进，末尾留一个空格，光标停在那个空格上
+      local line   = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
+      local indent = line:match('^%s*')
+      local keep   = (line:sub(#indent + 1) == '') and indent or (indent .. ' ')
+      if keep == '' then keep = ' ' end           -- 空行：dl 会留一个空格
+      vim.api.nvim_buf_set_lines(0, row - 1, row, false, { keep })
+      vim.api.nvim_win_set_cursor(0, { row, #keep - 1 })
+
+      -- 原生 p 语义：字符型贴在光标（末尾空格）后；不写任何寄存器
+      vim.cmd('normal! "+p')
+    end
+
+    -- 对粘贴进来的块做一次 fm 式重排（整块移位→=→移回→=），让缩进与上下文对齐；
+    -- 块范围按寄存器行数算（与 paste.lua 的 T 行粘贴同一套拆分）
+    _G.reflow_range(row, row + #plines - 1)
 
     local nl = vim.api.nvim_buf_get_lines(0, pos[1] - 1, pos[1], false)[1] or ''
     view.lnum     = pos[1]
@@ -290,7 +399,7 @@ do
     view.curswant = view.col
     view.coladd   = 0
     vim.fn.winrestview(view)
-  end, { desc = "清空当前行后粘贴（p 语义）+ fm 对齐（光标不动）" })
+  end, { desc = "清空当前行后粘贴（+ 寄存器）+ fm 对齐（光标不动）" })
 
   -- t[包裹字符]：覆盖包裹内内容；to[包裹字符]：覆盖整个包裹（含包裹符）
   for _, ch in ipairs(WRAP_CHARS) do
@@ -305,6 +414,15 @@ do
     end, { desc = "用剪贴板覆盖整个包裹内容（含包裹符，光标不动）" })
   end
 
+  -- 函数 / 类：tm/tom（函数内/整个函数）、tc/toc（类内/整个类）
+  for _, key in ipairs(TS_KEYS) do
+    local k = key
+    keymap.set("n", "t" .. k, function() overwrite_ts(k, false) end,
+      { desc = "用剪贴板覆盖" .. TS_QUERIES[k].label .. "内部（光标不动）" })
+    keymap.set("n", "to" .. k, function() overwrite_ts(k, true) end,
+      { desc = "用剪贴板覆盖整个" .. TS_QUERIES[k].label .. "（光标不动）" })
+  end
+
   -- t; / to;：自动识别光标所在最内层包裹符
   keymap.set("n", "t;", function()
     local ch = innermost_wrapper_char()
@@ -317,6 +435,17 @@ do
     if not ch then return warn_outside_wrapper() end
     overwrite("va" .. ch)
   end, { desc = "用剪贴板覆盖光标所在最内层整个包裹内容（含包裹符，自动识别，光标不动）" })
+
+  -- tA：用寄存器中的文本覆盖当前文件全部内容
+  keymap.set("n", "tA", function()
+    if not vim.bo.modifiable then return end
+    local src = vim.fn.getreg('"')
+    if src == '' then return end
+    local lines = vim.split(src, '\n', { plain = true })
+    if #lines > 1 and lines[#lines] == '' then table.remove(lines) end
+    if #lines == 0 then lines = { '' } end
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+  end, { desc = "用寄存器中的文本覆盖当前文件全部内容" })
 end
 
 -- ===== c：复制（n 模式 + Avante 缓冲区 i 模式）=====
@@ -352,6 +481,21 @@ for _, c in ipairs(WRAP_CHARS) do
   end))
 end
 
+-- 函数 / 类：cm/com（函数内/整个函数）、cc/coc（类内/整个类）
+for _, key in ipairs(TS_KEYS) do
+  local k = key
+  local function copy_ts(outer)
+    local pos = vim.api.nvim_win_get_cursor(0)
+    if not ts_select(k, outer) then return end
+    vim.cmd('normal! y')
+    vim.api.nvim_win_set_cursor(0, pos)
+  end
+  keymap.set("n", "c" .. k, function() copy_ts(false) end,
+    { desc = "复制" .. TS_QUERIES[k].label .. "内部（光标不动）" })
+  keymap.set("n", "co" .. k, function() copy_ts(true) end,
+    { desc = "复制整个" .. TS_QUERIES[k].label .. "（光标不动）" })
+end
+
 -- Avante 的聊天缓冲区（输入框 AvanteInput/AvantePromptInput、结果 Avante）默认处于插入模式，
 -- 上面的复制动作只注册在 n 模式，在 chat buffer 里按这些键只会把字符输入进去。
 -- 为 Avante 的缓冲区额外注册一份同函数的 i 模式 buffer-local 映射，让动作在 chat buffer 中直接生效。
@@ -359,6 +503,7 @@ do
   local copy_lhses = {
     "c,", "c.", "cj", "cl", "C",
     'c"', 'co"', "c'", "co'", "c[", "co[", "c{", "co{", "c(", "co(", "c<", "co<",
+    "cm", "com", "cc", "coc",
   }
   local group = vim.api.nvim_create_augroup("UserAvanteCopyKeys", { clear = true })
 
@@ -1189,3 +1334,173 @@ keymap.set("n", "fo;", function()
   end
   find_in_wrapper(ch, SI_PAIRS[ch] or ch, true)
 end, { desc = "当前文件内搜索光标所在最内层包裹范围（含包裹符，自动识别）" })
+
+
+
+
+
+-- rs: 替换最近的包裹字符 ------------------------------------------------------
+-- rs 后阻塞，等待输入一个新字符：
+--   ( [ { < " ' `   → 自动配成 ( ) [ ] { } < > "" '' ``
+--   其它字符(如 a)  → 两侧都用该字符：a…a
+--   输入右包裹字符(如 ) ) 也按左字符处理：) → (…)
+-- 生效条件：光标在包裹字符上或在包裹字符内；多层嵌套时取最近(最内)的一对
+-- Esc / Ctrl-C 取消；替换后光标仍停在原来的字符上，不偏移
+local opener_to_closer = {
+  ["("] = ")", ["["] = "]", ["{"] = "}", ["<"] = ">",
+  ['"'] = '"', ["'"] = "'", ["`"] = "`",
+}
+local closer_to_opener = {
+  [")"] = "(", ["]"] = "[", ["}"] = "{", [">"] = "<",
+}
+-- 包裹字符：() [] {} <>
+local bracket_open = { ["("] = ")", ["["] = "]", ["{"] = "}", ["<"] = ">" }
+local bracket_close = { [")"] = "(", ["]"] = "[", ["}"] = "{", [">"] = "<" }
+-- 找光标所在的最近一对包裹字符
+local function rs_find_pair()
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  -- 每行行首在全文中的字节偏移
+  local starts, len = {}, 0
+  for i, line in ipairs(lines) do
+    starts[i] = len
+    len = len + #line + 1 -- +1 是换行符
+  end
+  local text = table.concat(lines, "\n")
+  local cur = starts[row] + col -- 光标的绝对字节偏移
+  -- 是否是转义字符（前面奇数个反斜杠）
+  local function escaped(pos)
+    local n, p = 0, pos - 1
+    while p >= 0 and text:sub(p + 1, p + 1) == "\\" do
+      n, p = n + 1, p - 1
+    end
+    return n % 2 == 1
+  end
+  -- 保存包含光标、且跨度最小(最内)的一对
+  local best, best_span
+  local function consider(open_off, close_off, open_ch, close_ch)
+    if open_off <= cur and cur <= close_off then
+      local span = close_off - open_off
+      if not best_span or span < best_span then
+        best_span = span
+        best = { open_off, close_off, open_ch, close_ch }
+      end
+    end
+  end
+  local stack = {}  -- 未配对的左括号
+  local qt = {}     -- 本行内已打开的引号（引号不跨行配对）
+  local i = 0
+  while i < #text do
+    local ch = text:sub(i + 1, i + 1)
+    if ch == "\n" then
+      qt = {}
+    elseif ch == '"' or ch == "'" or ch == "`" then
+      if not escaped(i) then
+        -- 向左找同类型的未闭合引号，构成一对；中间未闭合的异类引号丢弃
+        local k
+        for j = #qt, 1, -1 do
+          if qt[j].ch == ch then
+            k = j
+            break
+          end
+        end
+        if k then
+          consider(qt[k].off, i, ch, ch)
+          for j = #qt, k, -1 do qt[j] = nil end
+        else
+          qt[#qt + 1] = { ch = ch, off = i }
+        end
+      end
+    elseif #qt == 0 and (bracket_open[ch] or bracket_close[ch]) then
+      if bracket_open[ch] then
+        stack[#stack + 1] = { off = i, ch = ch }
+      else
+        local top = stack[#stack]
+        if top and bracket_open[top.ch] == ch then
+          stack[#stack] = nil
+          consider(top.off, i, top.ch, ch)
+        end
+      end
+    end
+    i = i + 1
+  end
+  if not best then return nil end
+  -- 绝对偏移 → (行, 列)，列是 0 起的字节列
+  local function to_pos(off)
+    local lo, hi = 1, #lines
+    while lo < hi do
+      local mid = math.floor((lo + hi + 1) / 2)
+      if starts[mid] <= off then lo = mid else hi = mid - 1 end
+    end
+    return lo, off - starts[lo]
+  end
+  local open_row, open_col = to_pos(best[1])
+  local close_row, close_col = to_pos(best[2])
+  return {
+    open_row = open_row, open_col = open_col,
+    close_row = close_row, close_col = close_col,
+    open_ch = best[3], close_ch = best[4],
+  }
+end
+-- rs 预览：把将要被替换的一对包裹字符高亮（白色字体 + 跟随 Visual 的底色）
+local rs_hl_ns = vim.api.nvim_create_namespace("rs_wrap_preview")
+local function rs_apply_hl()
+  local visual = vim.api.nvim_get_hl(0, { name = "Visual", link = false })
+  vim.api.nvim_set_hl(0, "RsWrapPair", { fg = "#ffffff", bg = visual.bg })
+end
+rs_apply_hl()
+vim.api.nvim_create_autocmd("ColorScheme", { callback = rs_apply_hl })
+
+local function rs_preview_show(buf, target)
+  if not vim.api.nvim_buf_is_valid(buf) then return end
+  vim.api.nvim_buf_clear_namespace(buf, rs_hl_ns, 0, -1)
+  local hl = { hl_group = "RsWrapPair", hl_mode = "combine", priority = 200 }
+  vim.api.nvim_buf_set_extmark(buf, rs_hl_ns, target.open_row - 1, target.open_col,
+    vim.tbl_extend("force", hl, { end_col = target.open_col + #target.open_ch }))
+  vim.api.nvim_buf_set_extmark(buf, rs_hl_ns, target.close_row - 1, target.close_col,
+    vim.tbl_extend("force", hl, { end_col = target.close_col + #target.close_ch }))
+  -- getcharstr 阻塞前必须刷新，否则 extmark 高亮要等下次重绘才可见
+  vim.cmd("redraw")
+end
+
+local function rs_preview_clear(buf)
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_clear_namespace(buf, rs_hl_ns, 0, -1)
+    vim.cmd("redraw")
+  end
+end
+
+vim.keymap.set("n", "rs", function()
+  local target = rs_find_pair()
+  if not target then
+    vim.notify("not in wrappiing", vim.log.levels.WARN)
+    return
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  -- 先高亮这一对字符，让用户看清将替换哪一对
+  rs_preview_show(buf, target)
+  -- 阻塞等待输入一个新包裹字符（单键，无需回车）
+  local ok, input = pcall(vim.fn.getcharstr)
+  rs_preview_clear(buf)  -- 无论输入什么（含 Esc/Ctrl-C）都先撤掉高亮
+  if not ok or input == "" then return end
+  local ch = vim.fn.strcharpart(input, 0, 1)
+  local b = ch ~= "" and input:byte(1) or nil
+  -- 控制字符 / 特殊键(K_SPECIAL 0x80 起) → 视为取消
+  if not b or b < 32 or b == 127 or (b >= 128 and b < 194) then return end
+  -- 输入右包裹字符(如 `)`)时按左字符处理：) → (…)
+  local new_open = closer_to_opener[ch] or ch
+  local new_close = opener_to_closer[new_open] or new_open
+  if new_open == target.open_ch and new_close == target.close_ch then return end
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  -- 先改右侧再改左侧：左侧替换不影响右侧列号，undojoin 让整对只占一次 u
+  vim.api.nvim_buf_set_text(buf, target.close_row - 1, target.close_col,
+    target.close_row - 1, target.close_col + #target.close_ch, { new_close })
+  pcall(vim.cmd, "undojoin")
+  vim.api.nvim_buf_set_text(buf, target.open_row - 1, target.open_col,
+    target.open_row - 1, target.open_col + #target.open_ch, { new_open })
+  -- 左包裹字符长度变化时补偿光标，保证仍停在原来的字符上
+  if target.open_row == row and target.open_col < col then
+    col = col + #new_open - #target.open_ch
+  end
+  pcall(vim.api.nvim_win_set_cursor, 0, { row, col })
+end, { desc = "替换最近的包裹字符" })
