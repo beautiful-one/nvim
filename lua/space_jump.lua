@@ -15,13 +15,13 @@
 --         · 一行仅有 <=2 个非空白字符时不参与任何匹配（首参数 '.' 及单参空格的标签匹配除外）
 --         · ';' 通配所有特殊非空白字符（! @ # $ % ^ & * ( ) - _ = + { } [ ] ; : ' " , . / ? \ < >）
 --         · 空格和其他字符的跳转逻辑一致：空格按字面空格参与匹配（如 `{空格}{f}` 匹配“空格+f”，跳到空格处；`{;}{空格}` = 通配符+空格）
---         · 只有一个参数且为空格：匹配「空格 + 1~2 个非空白字符 + 空格」中的这些字符；匹配字段高亮并盖跳转标签（最近匹配不盖标签，光标已在此）
+--         · 只有一个参数且为空格：匹配「空格 + 1~2 个非空白字符 + 空格」中的这些字符；匹配字段高亮并盖跳转标签（最近匹配不盖标签，光标已在此）；这些字段不参与其它任何参数形式的匹配
 --         · `;;` 匹配连续 >=2 个 DOT_CHARS 整体
 --         · 第一参数为 '.'：立即在页内每行行末（行尾空白之前）盖跳转标签（无空白字符的行不贴；标签先去 ';' 的单字符，用完后追加 ';'+这些单字符，如 ;a ;b ... ;1 ;! ...）；其后追加任何参数均忽略
 --         · 收尾（进入标签阶段）条件：恰好 2 个字符，或只有一个参数且为空格 ——
 --           页内匹配字段以 Search 高亮，在除最近匹配（光标所在）外的每个匹配字段后的
 --           一个字符上用标签覆盖（a-z → A-Z → 0-9 → 标点，不含 ] 和 }；粉色底黑字）；
---           按标签跳到对应字段，按非标签字母视为空操作，Esc/C-c 取消
+--           按标签跳到对应字段，按非标签键取消并回到原位（<CR> 确认最近匹配），Esc/C-c 取消
 --         · 1 个字符且无空格：不显示标签和高亮，按 <CR> 确认（无自动确认）
 --   回车（<CR>）= 确认并收尾；空格不再作确认键（只作匹配字符/单参空格特殊匹配）
 --   输入走 vim.fn.input()；实时高亮/跳转挂 CmdlineChanged
@@ -51,12 +51,16 @@ local DOT_WILDCARD = (function()
 end)()
 local DOT_RUN = DOT_WILDCARD .. '\\{2,}'   -- 连续 >=2 个 DOT_CHARS 视作一个整体
 -- 只有一个参数且为空格时：匹配「空格 + 1~2 个非空白字符 + 空格」中的这些字符
+-- 这些字段只归该模式；其它参数形式在 matchstrpos_line() 中会被过滤掉
 local SPACE_CH_PAT = ' \\zs\\S\\S\\?\\ze '
 
 -- 匹配过滤：
 --   · 一行仅有 <=2 个非空白字符时不参与任何匹配；
 --   （首参数 '.' 的行末标签例外，直接走 draw_line_labels；
 --     只有一个参数且为空格的特殊匹配 SPACE_CH_PAT 同样例外）
+--   · SPACE_CH_PAT 匹配到的字段（被空格包住的 1~2 个非空白字符，如「 ab 」中的 ab）
+--     只允许“参数1为空格”的特殊模式匹配；其它任何参数（普通模式、快跳、H/J/K/L 续跳等）
+--     命中这些字段时一律跳过。
 local function line_has_enough_nonws(text)
   local stripped = text:gsub('%s', '')
   if #stripped <= 2 then return false end
@@ -66,15 +70,53 @@ local function line_has_enough_nonws(text)
   return true
 end
 
+-- text 中所有被空格包住的 1~2 个非空白字段的字节区间 { {s, e}, ... }
+local function space_field_ranges(text)
+  if not text:find(' ', 1, true) then return {} end
+  local out, from = {}, 0
+  while from <= #text do
+    local m = vim.fn.matchstrpos(text, SPACE_CH_PAT, from)
+    if m[2] < 0 then break end
+    out[#out + 1] = { m[2], m[3] }
+    from = math.max(m[3], m[2] + 1)
+  end
+  return out
+end
+
+local function overlaps_space_field(s, e, ranges)
+  for _, r in ipairs(ranges) do
+    if s < r[2] and r[1] < e then return true end
+  end
+  return false
+end
+
 local function matchstrpos_line(text, pat, from)
-  local special_space = (pat == SPACE_CH_PAT)
-  if not special_space and not line_has_enough_nonws(text) then
+  if pat == SPACE_CH_PAT then
+    return vim.fn.matchstrpos(text, pat, from or 0)
+  end
+  if not line_has_enough_nonws(text) then
     return { '', -1, -1 }
   end
-  return vim.fn.matchstrpos(text, pat, from or 0)
+  local pos = from or 0
+  local reserved
+  while pos <= #text do
+    local m = vim.fn.matchstrpos(text, pat, pos)
+    if m[2] < 0 then return m end
+    if m[3] <= m[2] then return m end     -- 零宽匹配：原样返回
+    if not reserved then reserved = space_field_ranges(text) end
+    if not overlaps_space_field(m[2], m[3], reserved) then
+      return m
+    end
+    pos = math.max(m[3], m[2] + 1)
+  end
+  return { '', -1, -1 }
 end
 
 local M = {}   -- 对外暴露的调试接口（require 时返回）
+
+-- ===== 全局配置（外部可覆盖；在 options.lua / init.lua 里设置）=====
+_G.SPACE_JUMP_HL_MS = 150
+_G.SPACE_JUMP_HL_MS = tonumber(_G.SPACE_JUMP_HL_MS) or 150
 
 -- 字面量文本 → Vim 正则（元字符转义；\X → 字面 X）
 -- 智能大小写（smartcase）：pattern 里没有大写字母 → 前缀 \c（忽略大小写）；
@@ -169,7 +211,7 @@ local function nearest_in_page(pat, ref, top, bot)
   return best or ref_hit
 end
 
--- 字段高亮：对齐搜索模式风，Search 高亮组，100ms 后自动清除
+-- 字段高亮：对齐搜索模式风，Search 高亮组，默认 100ms（_G.SPACE_JUMP_HL_MS）后自动清除
 local hl_ns = vim.api.nvim_create_namespace('JumpLineHL')
 local hl_gen = 0
 local hl_active = false
@@ -193,7 +235,7 @@ local function hl_flash(buf, ranges)   -- ranges: {行(1基), 起始列, 结束�
       if sync_till_maps then sync_till_maps() end
       if sync_replace_hl then sync_replace_hl() end
     end
-  end, 100)
+  end, tonumber(_G.SPACE_JUMP_HL_MS) or 100)
 end
 
 -- H/L：只高亮当前行的字段
@@ -316,25 +358,25 @@ local search_hl_q = nil          -- 当前搜索查询（包裹查询时记录 k
 local handle_wrapper_till       -- 前向声明：包裹范围高亮模式下的 t/T 替换（定义在搜索高亮区）
 
 -- ── 跳转历史栈（n / N 往返）──────────────────────────────────
--- 每个 nvim 窗口（原窗口 / :vnew / :tnew / term 终端窗口等）拥有独立的
--- 历史栈：栈按窗口 id 惰性创建，新窗口首次访问即为空，不继承任何其它窗口的栈。
--- 只记录「跳转起点」，不记录落点；每条记录为 {buffer, 行(1 基), 列(0 基), mark=extmark id}。
+-- 每个 tabpage 共享一份历史栈：同一 tab 内的多个窗口之间 n/N 可以往返
+-- （记录含起点窗口 id；跳回时先切回该窗口）。新 tab 首次访问为空。
+-- 只记录「跳转起点」，不记录落点；每条记录为 {buffer, 行(1 基), 列(0 基), win=窗口id, mark=extmark id}。
 -- 位置用 extmark 锚定在原文上：跳转后若文本增删（如在跳转落点处追加字符），
 -- 起点会随原文一起移动，n/N 回到的是原来的相对位置而不是旧的绝对行列。
 --   back：更早方向（N 取栈顶）    fwd：更新方向（n 取栈顶）
 -- 每次跳转把起点压入 back 并清空 fwd；N 从 back 弹到 fwd，n 从 fwd 弹回 back。
 -- 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。
 local JMAX = 200
-local stacks = {}       -- winid -> { back = {...}, fwd = {...}, log = {...} }
-local pending_visual = {}   -- winid -> { pos = {buf,row,col,mark}, src = ... }
+local stacks = {}       -- tabpage -> { back = {...}, fwd = {...}, log = {...} }
+local pending_visual = {}   -- winid -> { pos = {buf,row,col,win,mark}, src = ... }
 
 -- 位置锚点命名空间：栈里的位置都用 extmark 记录，文本编辑时自动跟着移动
 local pos_ns = vim.api.nvim_create_namespace('SpaceJumpPos')
 
 -- 把 {buf,row,col} 变成带 extmark 的位置；right_gravity 让「在光标处插入」
 -- （如 i 插入到当前字符前）时标记仍留在原字符上
-local function make_pos(buf, row, col)
-  local pos = { buf, row, col }
+local function make_pos(buf, row, col, win)
+  local pos = { buf, row, col, win = win or vim.api.nvim_get_current_win() }
   if vim.api.nvim_buf_is_valid(buf) then
     local ok, id = pcall(vim.api.nvim_buf_set_extmark, buf, pos_ns, row - 1, col, {
       right_gravity = true,
@@ -347,8 +389,11 @@ end
 
 -- 外部传入/新建的裸位置补上 extmark；已经是带 mark 的位置则原样返回
 local function ensure_pos(p)
-  if p.mark then return p end
-  return make_pos(p[1], p[2], p[3])
+  if p.mark then
+    if not p.win then p.win = vim.api.nvim_get_current_win() end
+    return p
+  end
+  return make_pos(p[1], p[2], p[3], p.win)
 end
 
 -- 丢弃位置的 extmark（条目弹出/清空时调用，避免残留）
@@ -376,45 +421,58 @@ local function drop_all(list)
   for _, p in ipairs(list) do drop_pos(p) end
 end
 
--- 取当前窗口的栈；首次访问该窗口时创建空栈（不复制任何其它窗口的状态）
+-- 取当前 tab 的栈（同 tab 的所有窗口共享）；首次访问该 tab 时创建空栈
 local function get_stack()
-  local win = vim.api.nvim_get_current_win()
-  local st = stacks[win]
+  local tab = vim.api.nvim_get_current_tabpage()
+  local st = stacks[tab]
   if not st then
     st = { back = {}, fwd = {}, log = {} }
-    stacks[win] = st
+    stacks[tab] = st
   end
   return st
 end
 
--- 窗口关闭时丢弃它的栈，避免 winid 复用串栈 / 内存泄漏
+local stack_group = vim.api.nvim_create_augroup('SpaceJumpStackIsolation', { clear = true })
+
+-- 窗口关闭时只清理挂起的 visual 起点（窗口历史仍保留在 tab 共享栈里）
 vim.api.nvim_create_autocmd('WinClosed', {
-  group = vim.api.nvim_create_augroup('SpaceJumpStackIsolation', { clear = true }),
+  group = stack_group,
   callback = function(args)
     local win = tonumber(args.match)
     if win then
-      local st = stacks[win]
-      if st then
-        drop_all(st.back)
-        drop_all(st.fwd)
-      end
       local p = pending_visual[win]
       if p then drop_pos(p.pos) end
-      stacks[win] = nil
       pending_visual[win] = nil
     end
   end,
-  desc = 'space_jump: 关闭窗口时清理该窗口的跳转栈',
+  desc = 'space_jump: 关闭窗口时清理挂起的 visual 起点',
+})
+
+-- tab 关闭时丢弃它的共享栈，避免 tabpage handle 失效后泄漏
+vim.api.nvim_create_autocmd('TabClosed', {
+  group = stack_group,
+  callback = function()
+    for tab, st in pairs(stacks) do
+      if not vim.api.nvim_tabpage_is_valid(tab) then
+        drop_all(st.back)
+        drop_all(st.fwd)
+        stacks[tab] = nil
+      end
+    end
+  end,
+  desc = 'space_jump: 关闭 tab 时清理该 tab 的跳转栈',
 })
 
 local function cur_pos()
+  local win = vim.api.nvim_get_current_win()
   local c = vim.api.nvim_win_get_cursor(0)
-  return { vim.api.nvim_get_current_buf(), c[1], c[2] }
+  return { vim.api.nvim_get_current_buf(), c[1], c[2], win = win }
 end
 
--- 比较两个位置：按解析后的当前位置比较（extmark 会随文本编辑变化）
+-- 比较两个位置：按解析后的当前位置比较（extmark 会随文本编辑变化；不同窗口视为不同位置）
 local function same_pos(a, b)
   if not a or not b then return false end
+  if (a.win or 0) ~= (b.win or 0) then return false end
   local ra, rb = resolve_pos(a), resolve_pos(b)
   return ra[1] == rb[1] and ra[2] == rb[2] and ra[3] == rb[3]
 end
@@ -449,7 +507,9 @@ end
 -- 一次跳转：把起点压入 back，落点不入栈；新跳转丢弃前进分支。
 -- 起点与当前光标相同（本次没有真正移动）时不压栈。
 local function record_jump(origin, src)
-  if not origin or same_pos(origin, cur_pos()) then return end
+  if not origin then return end
+  if not origin.win then origin.win = vim.api.nvim_get_current_win() end
+  if same_pos(origin, cur_pos()) then return end
   push_back(origin, src)
   clear_fwd(get_stack())
 end
@@ -491,11 +551,18 @@ local function native_jump(keys, src)
   record_jump(origin, src or keys)
 end
 
--- 跳到某位置（可跨 buffer；条目失效则返回 false，无副作用）
+-- 跳到某位置（可跨 buffer / 跨窗口；窗口已关闭则退回当前窗口；条目失效返回 false）
 local function goto_hist(pos)
   local p = resolve_pos(pos)                       -- 取 extmark 的当前实际位置
   local buf, row0, col0 = p[1], p[2], p[3]
   if not vim.api.nvim_buf_is_valid(buf) then return false end
+
+  -- 先切回记录时的窗口（win_gotoid 可跨 tab）；窗口已关闭则保持当前窗口
+  local win = pos.win
+  if win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_get_current_win() ~= win then
+    pcall(vim.fn.win_gotoid, win)
+  end
+
   if vim.api.nvim_get_current_buf() ~= buf then
     if not pcall(vim.api.nvim_win_set_buf, 0, buf) then return false end
   end
@@ -519,7 +586,7 @@ local function hist_goto(dir)
       src[#src] = nil                            -- 弹出
       if moved then                              -- 起点 == 落点：不压入对侧栈
         local dst = (dir < 0) and st.fwd or st.back
-        dst[#dst + 1] = make_pos(cur[1], cur[2], cur[3])
+        dst[#dst + 1] = make_pos(cur[1], cur[2], cur[3], cur.win)
         if #dst > JMAX then drop_pos(table.remove(dst, 1)) end
       end
       drop_pos(target)
@@ -542,7 +609,7 @@ local function fmt_stack(t)
   return '[' .. table.concat(out, ' ') .. ']'
 end
 
--- 返回当前窗口的栈：{ back = {...}, fwd = {...} }
+-- 返回当前 tab 的栈（同 tab 窗口共享）：{ back = {...}, fwd = {...} }
 function M.jump_stack()
   local st = get_stack()
   return { back = st.back, fwd = st.fwd }
@@ -564,7 +631,7 @@ function M.record_visual_entry(src)
   local win = vim.api.nvim_get_current_win()
   flush_visual_entry(win)
   local c = cur_pos()
-  pending_visual[win] = { pos = make_pos(c[1], c[2], c[3]), src = src or 'visual' }
+  pending_visual[win] = { pos = make_pos(c[1], c[2], c[3], win), src = src or 'visual' }
 end
 
 -- 离开 visual 时结算挂起的 visual 起点（位置相同则不压栈）
@@ -596,7 +663,7 @@ function M.print_stack()
     return table.concat(out, ' | ')
   end
   local lines = {
-    '窗口        : ' .. tostring(vim.api.nvim_get_current_win()),
+    'tab/窗口    : ' .. vim.fn.tabpagenr() .. ' / ' .. tostring(vim.api.nvim_get_current_win()),
     'back(N 更早): ' .. fmt_stack(st.back),
     'fwd (n 更新): ' .. fmt_stack(st.fwd),
     '最近压栈    : ' .. fmt_log(),
@@ -619,8 +686,10 @@ end, { desc = '打印 space_jump 跳转栈（back/fwd）' })
 
 -- 纵向字段跳转的纯计算（J/K 核心）：从 pos[1] 行沿 dir 在当前页 [top, bot] 内
 -- 找第一个含匹配的行，落在与该字段列最接近的匹配上（可回绕）。
+-- edge=true 时按行内从左到右（行首→行尾）的顺序选：dir>0 取该行第一个匹配，
+-- dir<0 取该行最后一个匹配（t/T 覆盖粘贴用，不依赖当前光标列）。
 -- pos 为 {行, 列(匹配起始)}；返回终点 {行, 列}。
-local function vertical_target(pos, dir, pat, top, bot)
+local function vertical_target(pos, dir, pat, top, bot, edge)
   local base_col = pos[2]
   local n = bot - top + 1
   local row = pos[1] + dir
@@ -628,10 +697,18 @@ local function vertical_target(pos, dir, pat, top, bot)
     if row > bot then row = top end           -- 越出页底 → 回绕到页顶
     if row < top then row = bot end           -- 越出页顶 → 回绕到页底
     local text = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
-    local best, best_d
-    for _, m in ipairs(scan_line(text, pat)) do
-      local d = math.abs(m[1] - base_col)
-      if not best_d or d < best_d then best, best_d = m[1], d end
+    local matches = scan_line(text, pat)
+    local best
+    if #matches > 0 then
+      if edge then
+        best = (dir > 0) and matches[1][1] or matches[#matches][1]
+      else
+        local best_d
+        for _, m in ipairs(matches) do
+          local d = math.abs(m[1] - base_col)
+          if not best_d or d < best_d then best, best_d = m[1], d end
+        end
+      end
     end
     if best then return { row, best } end
     row = row + dir
@@ -703,7 +780,8 @@ local function draw_labels(pat, skip, top, bot)
     end
   end
   for _, m in ipairs(matches) do                        -- 高亮全部匹配字段（含最近的）
-    vim.api.nvim_buf_add_highlight(buf, label_ns, 'Search', m[1] - 1, m[2], m[3])
+    local hl = (skip and m[1] == skip[1] and m[2] == skip[2]) and 'CurSearch' or 'Search'
+    vim.api.nvim_buf_add_highlight(buf, label_ns, hl, m[1] - 1, m[2], m[3])
   end
   local labels = {}
   local cnt = 0                                          -- 已盖标签数（不能对字符串键表用 #）
@@ -735,7 +813,7 @@ local function draw_labels(pat, skip, top, bot)
 end
 
 -- 标签阶段（2 字符自动收尾、cmdline 关闭后）：画标签，用 getcharstr 等一个键。
--- 返回 'jump' / 'noop' / 'cancel' / nil
+-- 返回 'jump' / 'confirm'（<CR> 确认最近匹配） / 'noop' / 'cancel' / nil
 local function label_stage(pat)
   local skip = (S and S.base) or nil
   local labels = draw_labels(pat, skip, S and S.page_top, S and S.page_bot)
@@ -750,12 +828,13 @@ local function label_stage(pat)
   local c = vim.fn.getcharstr()
   clear_labels()
   if c == '\27' or c == '\3' then return 'cancel' end
+  if c == '\r' or c == '\n' then return 'confirm' end  -- <CR>：确认最近匹配（预览已在目标上）
   local tgt = labels[c]
   if tgt then
     vim.api.nvim_win_set_cursor(0, { tgt[1], tgt[2] })
     return 'jump'
   end
-  return 'noop'                                         -- 非标签字符：空操作
+  return 'noop'                                         -- 非标签字符：由 command() 取消并回到原位
 end
 
 -- 行末标签：在有非空白字符的行上盖标签（排除空行/纯空白行）；
@@ -828,7 +907,34 @@ local function line_stage()
   return 'noop'
 end
 
--- 把 @/、hlsearch、光标更新到当前输入；返回 (模式, 用于提示的 pattern)
+-- 实时预览高亮（跳转模式输入期间）：只画过滤后的匹配，不用原生 hlsearch
+-- （原生 hlsearch 无法排除 SPACE_CH_PAT 专属字段）
+local preview_hl_ns = vim.api.nvim_create_namespace('SpaceJumpPreviewHL')
+
+local function clear_preview_hl(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  if vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_clear_namespace, buf, preview_hl_ns, 0, -1)
+  end
+end
+
+local function paint_preview_hl(pat, top, bot, current)
+  local buf = vim.api.nvim_get_current_buf()
+  clear_preview_hl(buf)
+  if not pat or pat == '' then return end
+  top = top or vim.fn.line('w0')
+  bot = bot or vim.fn.line('w$')
+  for r = top, bot do
+    local text = vim.api.nvim_buf_get_lines(buf, r - 1, r, false)[1] or ''
+    for _, m in ipairs(scan_line(text, pat)) do
+      local hl = (current and current[1] == r and current[2] == m[1])
+        and 'CurSearch' or 'Search'
+      vim.api.nvim_buf_add_highlight(buf, preview_hl_ns, hl, r - 1, m[1], m[2])
+    end
+  end
+end
+
+-- 把 @/、预览高亮、光标更新到当前输入；返回 (模式, 用于提示的 pattern)
 -- 空格跳转：直接输入 1-2 个非空白字符（不包 '）：
 --   · 1 个字符（无空格）：实时跳到最近匹配，不画标签、显示高亮；
 --   · 恰好 2 个字符，或输入里带了空格参数：实时跳到最近匹配，并自动收尾
@@ -843,6 +949,7 @@ local function preview(raw)
   -- ★ 第一参数为 '.'（行末）：行末跳转；其后追加任何字符均无效
   local c1 = raw:sub(1, 1)
   if c1 == '.' then
+    clear_preview_hl()
     if not S.line_edge then
       S.line_edge = 'end'
       vim.o.hlsearch = false
@@ -863,7 +970,8 @@ local function preview(raw)
   if raw == ' ' then
     local pat = SPACE_CH_PAT
     vim.fn.setreg('/', pat)
-    vim.o.hlsearch = true
+    vim.o.hlsearch = false
+    vim.cmd('nohlsearch')
     local t
     if S.base and S.base_pat == pat then
       t = S.base
@@ -872,6 +980,7 @@ local function preview(raw)
       S.base, S.base_pat = t, pat
     end
     S.found = t ~= nil
+    paint_preview_hl(pat, S.page_top, S.page_bot, t)
     if not t then
       vim.api.nvim_win_set_cursor(0, S.origin)
       return 'jump', pat
@@ -887,7 +996,9 @@ local function preview(raw)
 
   local n = vim.fn.strchars(raw)
   if n == 0 then                                 -- 空输入：还原
+    vim.o.hlsearch = false
     vim.fn.setreg('/', S.old_pat); vim.cmd('nohlsearch')
+    clear_preview_hl()
     vim.api.nvim_win_set_cursor(0, S.origin); S.found = false
     return 'jump', ''
   end
@@ -903,11 +1014,10 @@ local function preview(raw)
   local complete = vim.fn.strchars(ptext) >= 2
   local lead_space = raw:sub(1, 1) == ' '
   -- 参数1为空格（且不止一个参数）：不显示高亮；其余输入显示高亮
+  vim.o.hlsearch = false
+  vim.cmd('nohlsearch')
   if lead_space then
-    vim.o.hlsearch = false
-    vim.cmd('nohlsearch')
-  else
-    vim.o.hlsearch = true
+    clear_preview_hl()
   end
   -- 基准 = 离 origin 最近的匹配，只在「按 ␣ 时」的固定页范围内，不随滚动漂移
   -- 缓存键用完整 pat（含锚点），避免 `}` 与 `} ` 误共用基准
@@ -919,6 +1029,9 @@ local function preview(raw)
     S.base, S.base_pat = t, pat
   end
   S.found = t ~= nil
+  if not lead_space then
+    paint_preview_hl(pat, S.page_top, S.page_bot, t)
+  end
   if not t then
     vim.api.nvim_win_set_cursor(0, S.origin)
     return 'jump', pat
@@ -1055,10 +1168,17 @@ vim.api.nvim_create_autocmd('CmdlineChanged', {
 --     `; ` 解析为通配符后跟字面空格；`;;` 匹配连续 >=2 个 DOT_CHARS 整体；
 --     恰好 2 个字符（无空格）：实时跳到最近匹配，然后自动收尾（<CR>），
 --       进入 label_stage()：页内其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字），
---       按标签跳到对应字段，非标签字符空操作，Esc/C-c 取消；
+--       按标签跳到对应字段，<CR> 确认最近匹配，其他非标签字符取消并回到原位，Esc/C-c 取消；
 --     空格不再作确认键，<CR> 才是确认。
-local function command(prompt)
+local function command(prompt, opts)
+  opts = opts or {}
+  local origin_win = vim.api.nvim_get_current_win()
   local origin  = vim.api.nvim_win_get_cursor(0)
+  local jump_origin = opts.jump_origin or {
+    vim.api.nvim_get_current_buf(), origin[1], origin[2], win = origin_win,
+  }
+  if not jump_origin.win then jump_origin.win = origin_win end
+  local jump_src = opts.src or '␣跳转'
   local view    = vim.fn.winsaveview()
   local old_pat = vim.fn.getreg('/')
   local old_hl  = vim.o.hlsearch
@@ -1086,6 +1206,7 @@ local function command(prompt)
 
   -- 统一收尾: 恢复选区(+ 可选落到目标)
   local function finish(target)
+    clear_preview_hl()
     clear_sel(sel)
     if not was_visual then return end
     local gv = vim.api.nvim_replace_termcodes('gv', true, false, true)
@@ -1102,6 +1223,14 @@ local function command(prompt)
     end
     if target and in_visual() then
       pcall(vim.api.nvim_win_set_cursor, 0, target)    -- 光标落到目标, 选区随之扩展
+    end
+  end
+
+  -- 跨窗口跳转异常退出：回到进入跳转模式前的原窗口/原位置
+  local function back_to_jump_origin()
+    local ow = jump_origin.win
+    if ow and ow ~= vim.api.nvim_get_current_win() and vim.api.nvim_win_is_valid(ow) then
+      pcall(goto_hist, jump_origin)
     end
   end
 
@@ -1124,14 +1253,17 @@ local function command(prompt)
     vim.o.guicursor = st.old_gc                       -- 恢复光标（防上面隐藏过）
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
     vim.cmd('nohlsearch'); vim.fn.winrestview(view)
+    clear_preview_hl()
     clear_sel(sel)
     pcall(vim.api.nvim_win_set_cursor, 0, origin)       -- 回到进入命令前的位置
+    back_to_jump_origin()
     return
   end
 
   -- ★ 第一参数为 '.'（行末）：在有非空白字符的行末盖标签并跳转（标签不够时用 ';'+单标签组合）；其后追加任何参数均忽略
   local edge = (raw:sub(1, 1) == '.') and 'end' or nil
   if edge then
+    clear_preview_hl()
     vim.o.hlsearch = false
     vim.cmd('nohlsearch')
     S = st
@@ -1140,23 +1272,26 @@ local function command(prompt)
     vim.o.guicursor = st.old_gc
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
     vim.cmd('nohlsearch')
-    if label_result == 'cancel' then
+    if label_result ~= 'jump' then
       vim.fn.winrestview(view)
       finish(nil)
+      back_to_jump_origin()
       pcall(vim.cmd, 'redraw')
       return
     end
     finish(vim.api.nvim_win_get_cursor(0))
-    record_jump({ vim.api.nvim_get_current_buf(), origin[1], origin[2] }, '␣跳转')
+    record_jump(jump_origin, jump_src)
     pcall(vim.cmd, 'redraw')
     return
   end
 
   local space_only = (raw == ' ')
   if raw == '' then                                     -- 回车但没填内容：还原
+    vim.o.guicursor = st.old_gc
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
     vim.cmd('nohlsearch'); vim.fn.winrestview(view)
     finish(nil)
+    back_to_jump_origin()
     return
   end
   -- 参数为前 1-2 个字符（空格同样作为参数字符）
@@ -1170,17 +1305,21 @@ local function command(prompt)
   S = nil
 
   if pat == '' then
+    vim.o.guicursor = st.old_gc
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
     vim.cmd('nohlsearch'); vim.fn.winrestview(view)
     finish(nil)
+    back_to_jump_origin()
     return
   end
 
   if not st.found then                                  -- 没找到就报警，不移动
     vim.notify('Pattern not found: ' .. ptext2 .. '.', vim.log.levels.WARN)
+    vim.o.guicursor = st.old_gc
     vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
-    vim.cmd('nohlsearch')
+    vim.cmd('nohlsearch'); vim.fn.winrestview(view)
     finish(vim.api.nvim_win_get_cursor(0))
+    back_to_jump_origin()
     return
   end
 
@@ -1189,11 +1328,12 @@ local function command(prompt)
     S = st
     local label_result = label_stage(pat)
     S = nil
-    if label_result == 'cancel' then                    -- Esc/C-c：取消整次跳转
+    if label_result == 'cancel' or label_result == 'noop' then  -- Esc/C-c/非标签键：取消整次跳转，回原位
       vim.o.guicursor = st.old_gc
       vim.fn.setreg('/', old_pat); vim.o.hlsearch = old_hl
       vim.cmd('nohlsearch'); vim.fn.winrestview(view)
       finish(nil)
+      back_to_jump_origin()
       pcall(vim.cmd, 'redraw')
       return
     end
@@ -1207,13 +1347,36 @@ local function command(prompt)
   vim.cmd('nohlsearch')
   finish(vim.api.nvim_win_get_cursor(0))
   -- ★ 跳转成功：把起点（按 ␣ 时的位置）压入跳转栈，n/N 可往返
-  record_jump({ vim.api.nvim_get_current_buf(), origin[1], origin[2] }, '␣跳转')
+  record_jump(jump_origin, jump_src)
   pcall(vim.cmd, 'redraw')
 end
 
+-- 在当前 tab 的相邻窗口进入跳转模式：wincmd h/l 只切换目标窗口（该窗口内光标不动）
+-- 原窗口位置作为跳转起点压栈，n/N 可在窗口间往返。
+local function jump_adjacent_window(dir)
+  local old_win = vim.api.nvim_get_current_win()
+  local cur = vim.api.nvim_win_get_cursor(0)
+  local jump_origin = { vim.api.nvim_get_current_buf(), cur[1], cur[2], win = old_win }
+  vim.cmd(dir < 0 and 'wincmd h' or 'wincmd l')
+  local new_win = vim.api.nvim_get_current_win()
+  if new_win == old_win then
+    vim.notify((dir < 0 and 'No left' or 'No right') .. ' window', vim.log.levels.WARN)
+    return
+  end
+  command('jump: ', {
+    jump_origin = jump_origin,
+    src = (dir < 0 and '␣左窗跳转' or '␣右窗跳转'),
+  })
+end
+
+vim.keymap.set('n', ', ', function() jump_adjacent_window(-1) end,
+  { desc = '在左侧窗口进行空格跳转（只在左窗匹配，n/N 可跨窗口返回）' })
+vim.keymap.set('n', '. ', function() jump_adjacent_window(1) end,
+  { desc = '在右侧窗口进行空格跳转（只在右窗匹配，n/N 可跨窗口返回）' })
+
 -- 映射
 vim.keymap.set({ 'n', 'v' }, ' ', function() command('jump: ') end,
-  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配，';' 通配所有特殊非空白字符；2 字符或带空格参数自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字；相邻匹配处插入标签不覆盖），按标签跳到对应字段，非标签空操作；首参数 '.'=行末跳转（每行行末盖标签，无空白字符的行不贴，去 ';' 单标签用完后用 ';'+单标签组合，忽略后续输入）；空格和其他字符逻辑一致按字面匹配；只有一个参数且为空格时匹配「空格+1~2个非空白字符+空格」中的这些字符并盖标签，<CR>=确认，Esc=取消" })
+  { desc = "空格跳转：输入 1-2 个非空白字符实时跳到最近匹配，';' 通配所有特殊非空白字符；2 字符或带空格参数自动收尾（<CR>，cmdline 关闭）并在其余匹配处盖标签（a-z→A-Z→0-9→标点，粉底黑字；相邻匹配处插入标签不覆盖），按标签跳到对应字段，<CR> 确认最近匹配，其他非标签字符取消并回到原位；首参数 '.'=行末跳转（每行行末盖标签，无空白字符的行不贴，去 ';' 单标签用完后用 ';'+单标签组合，忽略后续输入）；空格和其他字符逻辑一致按字面匹配；只有一个参数且为空格时匹配「空格+1~2个非空白字符+空格」中的这些字符并盖标签，<CR>=确认，Esc=取消" })
 
 -- ══════════════════════════════════════════════════════════════════════
 -- 快跳：[数字]<CR>（限当前页）
@@ -1478,15 +1641,16 @@ end
 
 -- J / K：纵向字段跳转，当前页范围（w0..w$）。沿方向找第一个含匹配的行，
 -- 落在与当前字段列最接近的匹配上（优先同列）。核心计算见 vertical_target()。
-local function jump_vertical(dir, pat)
+local function jump_vertical(dir, pat, edge)
   local cur = vim.api.nvim_win_get_cursor(0)
   local s = match_at_cursor(pat)
   if s then cur = { cur[1], s } end          -- 光标在匹配上：以其起始列对齐
   local top, bot = vim.fn.line('w0'), vim.fn.line('w$')
-  local target = vertical_target(cur, dir, pat, top, bot)
+  local target = vertical_target(cur, dir, pat, top, bot, edge)
   if target then
     vim.api.nvim_win_set_cursor(0, target)
-    hl_page_matches(pat)                     -- ★ 高亮跳转后当前页全部字段（100ms）
+    local text = vim.api.nvim_buf_get_lines(0, target[1] - 1, target[1], false)[1] or ''
+    hl_line_matches(target[1], scan_line(text, pat))  -- ★ 只高亮跳转后当前行全部字段（100ms）
     return true
   end
   return false
@@ -1620,10 +1784,10 @@ local function overwrite_till(key)
     local ok
     if key == 't' then
       ok = jump_dir(1)
-      if not ok then ok = jump_vert(1) end
+      if not ok then ok = jump_vertical(1, pat, true) end
     else
       ok = jump_dir(-1)
-      if not ok then ok = jump_vert(-1) end
+      if not ok then ok = jump_vertical(-1, pat, true) end
     end
     if not ok then return end
     cur = vim.api.nvim_win_get_cursor(0)
@@ -1657,11 +1821,12 @@ local function overwrite_till(key)
   record_replaced_range(row, s, lines)
 end
 
--- 高亮模式与普通 n 模式隔离：仅高亮时安装 nowait 的 t 映射；退出高亮时删除，
--- 恢复普通模式原生 t 及 big_alter 的 t* 组合映射。
--- 注意：T 留给 paste.lua 的粘贴映射，不在这里抢占/删除。
+-- 高亮模式与普通 n 模式隔离：仅高亮时安装 nowait 的 t/T 映射；退出高亮时删除，
+-- 恢复普通模式原生 t 及 big_alter 的 t* 组合映射，并把 paste.lua 的 T 粘贴映射还原。
 local till_maps_active = false
 local TILL_DESC_T = '高亮模式：跳到下一高亮字段并用剪切板内容覆盖（先 L 后 J）'
+local TILL_DESC_T_PREV = '高亮模式：跳到上一高亮字段并用剪切板内容覆盖（先 H 后 K）'
+local saved_T_map   -- 进入高亮前普通模式 T 的映射（通常为 paste.lua 的粘贴），退出时恢复
 
 sync_till_maps = function()
   local active = is_highlight_mode()
@@ -1670,10 +1835,22 @@ sync_till_maps = function()
   if active then
     vim.keymap.set('n', 't', function() overwrite_till('t') end,
       { nowait = true, desc = TILL_DESC_T })
+    local mt = vim.fn.maparg('T', 'n', false, true)
+    saved_T_map = (type(mt) == 'table' and next(mt) ~= nil) and mt or nil
+    vim.keymap.set('n', 'T', function() overwrite_till('T') end,
+      { nowait = true, desc = TILL_DESC_T_PREV })
   else
     local mt = vim.fn.maparg('t', 'n', false, true)
     if type(mt) == 'table' and mt.desc == TILL_DESC_T then
       pcall(vim.keymap.del, 'n', 't')
+    end
+    local mT = vim.fn.maparg('T', 'n', false, true)
+    if type(mT) == 'table' and mT.desc == TILL_DESC_T_PREV then
+      pcall(vim.keymap.del, 'n', 'T')
+    end
+    if saved_T_map then
+      pcall(vim.fn.mapset, 'n', false, saved_T_map)
+      saved_T_map = nil
     end
   end
 end
@@ -1715,7 +1892,7 @@ sync_replace_hl()
 --   'n' ：跳到更新的记录（类似 <C-i>）
 --   ␣ 命令框 <CR>/空格 确认跳转、[N]<CR> 都只把“起点”压入 back
 --   每次跳转清空 fwd；N/n 在 back/fwd 间弹栈，栈空/到底时为空操作（禁用原生 n/N）
---   每个 nvim 窗口（:vnew / :tnew / term 终端等）拥有独立栈，新窗口为空、不继承
+--   每个 tabpage 共享一份栈：同 tab 的多个窗口之间 n/N 可往返（记录含窗口 id）
 
 vim.keymap.set({ 'n', 'v' }, 'N', function() hist_goto(-1) end,
   { desc = '跳到更早的跳转记录（边界为空操作）' })
@@ -2316,7 +2493,7 @@ return M
 --    · 恰好 2 个字符：preview() 立即收尾（自动按 <CR>，cmdline 光标消失），
 --      进入 label_stage()：页内其余匹配处盖标签（a-z→A-Z→0-9→标点，粉色底黑字）：
 --      字段后有字符则覆盖它；字段在行尾（如 `};`）则 inline 紧贴行尾（均在字段后第 1 个位置）；
---      按标签字符 → 跳到对应字段；按非标签字符 → 空操作（停在最近匹配）；
+--      按标签字符 → 跳到对应字段；<CR> → 确认最近匹配；其他非标签字符 → 取消并回到原位；
 --      Esc/C-c → 取消整次跳转（还原）。最近匹配无需标签：光标已在上面。
 --    · 1 个字符：不画标签、不显示高亮。
 --    · 实时高亮的原理：setreg('/', pat) + hlsearch=true 之后必须显式
@@ -2336,7 +2513,7 @@ return M
 --    · 范围 w0..w$：沿方向逐行找第一个含匹配的行，落在与当前
 --      字段列最接近的匹配上（光标在匹配上时以其起始列对齐）；越出
 --      页顶/页底回绕到另一侧，一圈（页内行数 n 次）内必覆盖全部。
---    · 跳转后 hl_page_matches() 高亮当前页全部匹配（100ms 自动清除）。
+--    · 跳转后 hl_line_matches() 高亮目标行全部匹配（100ms 自动清除）。
 --
 -- 4b) [N]<CR> → quick_collect() → quick_jump_page()：页内快跳（限当前页）
 --    · 触发：在 n/v 模式按 `数字`（可连按多位）再按 <CR> 确认 ——
@@ -2371,11 +2548,11 @@ return M
 --    · 不支持计数：数字键已被 4b) 的页内快跳收集器截走。
 --
 -- 5) n / N：跳转历史栈（替代原来的单 prev 两点往返）
---    · 只记「起点」不记落点，记录为 {buffer, 行, 列}；back 栈供 N 更早，
+--    · 只记「起点」不记落点，记录为 {buffer, 行, 列, 窗口 id}；back 栈供 N 更早，
 --      fwd 栈供 n 更新。新跳转丢弃 fwd 前进分支（与 <C-o><C-i> 一致）。
---    · 每个 nvim 窗口（原窗口 / :vnew / :tnew / term 终端窗口等）拥有独立栈：
---      栈按窗口 id 惰性创建，新窗口首次访问即为空，不继承任何其它窗口的栈；
---      窗口关闭时其栈被清理。
+--    · 每个 tabpage 共享一份栈：同一 tab 内多个窗口之间 n/N 可往返；
+--      跳转时先切回记录所在窗口再恢复 buffer/光标；窗口已关闭则退回当前窗口。
+--      新 tab 首次访问为空；tab 关闭时其栈被清理。
 --    · 例：依次 1→3→4→6 后 back = [1,3,4]；N 依次回到 4、3、1（同时把
 --      6、4、3 压入 fwd），到底后 N 空操作；n 再沿 3、4、6 前进。
 --    · 边界（栈空 / 走到底）一律空操作，不触发原生 n/N。

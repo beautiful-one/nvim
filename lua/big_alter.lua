@@ -1442,11 +1442,10 @@ local function rs_find_pair()
     open_ch = best[3], close_ch = best[4],
   }
 end
--- rs 预览：把将要被替换的一对包裹字符高亮（白色字体 + 跟随 Visual 的底色）
+-- rs 预览：把将要被替换的一对包裹字符高亮（白色字体 + 固定底色 #3d59a1）
 local rs_hl_ns = vim.api.nvim_create_namespace("rs_wrap_preview")
 local function rs_apply_hl()
-  local visual = vim.api.nvim_get_hl(0, { name = "Visual", link = false })
-  vim.api.nvim_set_hl(0, "RsWrapPair", { fg = "#ffffff", bg = visual.bg })
+  vim.api.nvim_set_hl(0, "RsWrapPair", { fg = "#ffffff", bg = "#3d59a1" })
 end
 rs_apply_hl()
 vim.api.nvim_create_autocmd("ColorScheme", { callback = rs_apply_hl })

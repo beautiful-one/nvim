@@ -718,7 +718,35 @@ keymap.set('n', 'fg', builtin.git_files, {})  -- 查找 git 仓库中的文件
 keymap.set('n', '<C-f>', builtin.live_grep, {})  -- 在当前文件所在的 Git 仓库根目录(不是 Git 仓库，那就是 当前工作目录) 所有文中实时搜索字段
 keymap.set('n', 'fb', builtin.buffers, {})  -- 查找已打开的缓冲区(已打开的目录)
 keymap.set('n', 'F', builtin.oldfiles, {})  -- 查找最近打开的文件
-keymap.set('n', "ff", builtin.current_buffer_fuzzy_find, {})  -- 当前文件中查找字段
+-- 当前文件模糊查找：选中后把跳转起点压入 space_jump 的 n/N 跳转栈
+local function current_buffer_fuzzy_find_with_jump(opts)
+  local ok_sj, sj = pcall(require, 'space_jump')
+  local origin = (ok_sj and sj.cursor_pos) and sj.cursor_pos() or nil
+  opts = opts or {}
+  local user_attach = opts.attach_mappings
+  opts.attach_mappings = function(prompt_bufnr, map)
+    local function select_and_record(pb)
+      local ok_a, actions = pcall(require, 'telescope.actions')
+      if ok_a and actions and actions.select_default then
+        actions.select_default(pb)
+      end
+      if origin and ok_sj and sj.record_origin then
+        -- builtin 的 select_default 用 vim.schedule 设置光标；排在它之后再记录起点
+        vim.schedule(function()
+          sj.record_origin(origin, 'ff跳转')
+        end)
+      end
+    end
+    map('i', '<CR>', select_and_record)
+    map('n', '<CR>', select_and_record)
+    if user_attach then return user_attach(prompt_bufnr, map) end
+    return true
+  end
+  return builtin.current_buffer_fuzzy_find(opts)
+end
+keymap.set('n', "ff", function()
+  current_buffer_fuzzy_find_with_jump({})
+end, { desc = '当前文件中查找字段（n/N 可返回）' })
 keymap.set('n', 'fs', builtin.lsp_document_symbols, { desc = '搜索当前文件符号' })  -- 文件符号: 函数 结构体 枚举 联合体 类 宏定义 类型定义 全局变量 命名空间
 
 keymap.set("n", "<leader>fj", function()
